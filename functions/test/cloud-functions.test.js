@@ -109,6 +109,125 @@ async function main() {
     report('demoting the last remaining admin is blocked', false);
   } catch (e) { report('demoting the last remaining admin is blocked', e.code === 'failed-precondition', e.code); }
 
+  // ── seedMockAdmins: admin-only (Phase A, SEC-2) ─────────────────────────────
+
+  const seed = test.wrap(myFunctions.seedMockAdmins);
+  const mockAdmins = { admins: [{ name: 'Mock A' }, { name: 'Mock B' }, { name: 'Mock C' }] };
+
+  try {
+    await seed(mockAdmins, { auth: { uid: 'rando' } });
+    report('non-admin cannot seed mock admin docs', false);
+  } catch (e) { report('non-admin cannot seed mock admin docs', e.code === 'permission-denied', e.code); }
+
+  try {
+    await seed(mockAdmins, {});
+    report('unauthenticated seeding is denied', false);
+  } catch (e) { report('unauthenticated seeding is denied', e.code === 'unauthenticated', e.code); }
+
+  const seeded = await seed(mockAdmins, { auth: { uid: 'admin1' } });
+  report('admin can still seed mock admin docs', seeded.success === true && seeded.count === 3);
+
+  // With 3 mock admin docs present, admin1 is still the only REAL admin.
+  try {
+    await wrapped({ targetUid: 'admin1', newRole: 'petOwner' }, { auth: { uid: 'admin1' } });
+    report('mock admin docs do not let the last real admin be demoted', false);
+  } catch (e) {
+    report('mock admin docs do not let the last real admin be demoted', e.code === 'failed-precondition', e.code);
+  }
+  const admin1After = await db.collection('users').doc('admin1').get();
+  report('last real admin keeps the admin role', admin1After.data().role === 'admin');
+
+  // ── Last-admin guard under concurrency (Phase A review) ─────────────────────
+  // Two real admins demote each other at the same moment. Without a
+  // transaction both see "2 admins", both succeed, and nobody is left.
+
+  for (const uid of ['raceA', 'raceB']) {
+    await admin.auth().createUser({ uid });
+    await db.collection('users').doc(uid).set({ role: 'admin', name: uid });
+  }
+  // Only raceA and raceB are real admins now (admin1 is demoted to petOwner
+  // for this check, then restored below).
+  await db.collection('users').doc('admin1').update({ role: 'petOwner' });
+  const raceResults = await Promise.allSettled([
+    wrapped({ targetUid: 'raceB', newRole: 'petOwner' }, { auth: { uid: 'raceA' } }),
+    wrapped({ targetUid: 'raceA', newRole: 'petOwner' }, { auth: { uid: 'raceB' } }),
+  ]);
+  const raceOk = raceResults.filter((r) => r.status === 'fulfilled').length;
+  const realAdminsLeft = (await db.collection('users').where('role', '==', 'admin').get())
+    .docs.filter((d) => d.data().isMock !== true).length;
+  report('concurrent mutual demotion never removes the last real admin', realAdminsLeft >= 1,
+    `admins left: ${realAdminsLeft}, succeeded: ${raceOk}`);
+  report('exactly one of two concurrent mutual demotions succeeds', raceOk === 1, `succeeded: ${raceOk}`);
+  await db.collection('users').doc('admin1').update({ role: 'admin' });
+
+  // ── Comment count is server-maintained (Phase A, SEC-6) ─────────────────────
+  // Firestore triggers are delivered at least once and in no guaranteed
+  // order, so the counter must ignore duplicate events, a delete processed
+  // before its create, and concurrent events on the same post.
+
+  const onCreate = myFunctions.onCommentCreate && test.wrap(myFunctions.onCommentCreate);
+  const onDelete = myFunctions.onCommentDelete && test.wrap(myFunctions.onCommentDelete);
+  report('onCommentCreate/onCommentDelete triggers exist', Boolean(onCreate && onDelete));
+  if (onCreate && onDelete) {
+    const postRef = db.collection('posts').doc('cp1');
+    const count = async () => (await postRef.get()).data().commentCount;
+    const ctxFor = (commentId) => ({ params: { postId: 'cp1', commentId } });
+    // Write the comment for real (as the client would), then fire the trigger.
+    const addComment = async (commentId) => {
+      await postRef.collection('comments').doc(commentId).set({ authorUid: 'target', text: commentId });
+      return test.firestore.makeDocumentSnapshot({ text: commentId }, `posts/cp1/comments/${commentId}`);
+    };
+    const removeComment = async (commentId) => {
+      await postRef.collection('comments').doc(commentId).delete();
+      return test.firestore.makeDocumentSnapshot({ text: commentId }, `posts/cp1/comments/${commentId}`);
+    };
+
+    await postRef.set({ authorUid: 'rando', commentCount: 0, likes: [] });
+
+    const s1 = await addComment('c1');
+    await onCreate(s1, ctxFor('c1'));
+    await onCreate(await addComment('c2'), ctxFor('c2'));
+    report('comment count increments on each new comment', await count() === 2);
+
+    await onCreate(s1, ctxFor('c1'));
+    await Promise.all([onCreate(s1, ctxFor('c1')), onCreate(s1, ctxFor('c1'))]);
+    report('duplicate create events are counted once', await count() === 2);
+
+    const d1 = await removeComment('c1');
+    await onDelete(d1, ctxFor('c1'));
+    report('comment count decrements when a comment is deleted', await count() === 1);
+
+    await onDelete(d1, ctxFor('c1'));
+    await Promise.all([onDelete(d1, ctxFor('c1')), onDelete(d1, ctxFor('c1'))]);
+    report('duplicate delete events are counted once', await count() === 1);
+
+    // Create event arrives after the comment was already deleted (and its
+    // delete event, finding nothing counted, did nothing).
+    await addComment('c3');
+    const d3 = await removeComment('c3');
+    await onDelete(d3, ctxFor('c3'));
+    await onCreate(d3, ctxFor('c3'));
+    report('a create event processed after its delete adds nothing', await count() === 1);
+
+    const burst = [];
+    for (let i = 0; i < 6; i++) burst.push(await addComment(`b${i}`));
+    await Promise.all(burst.map((s, i) => onCreate(s, ctxFor(`b${i}`))));
+    report('six concurrent new comments are all counted', await count() === 7, `count: ${await count()}`);
+
+    await postRef.update({ commentCount: 0 });
+    await onDelete(await removeComment('b0'), ctxFor('b0'));
+    report('comment count never goes below zero', await count() === 0);
+
+    const markers = await postRef.collection('countedComments').get();
+    await postRef.delete();
+    let threw = false;
+    try { await onDelete(await removeComment('b1'), ctxFor('b1')); } catch (_) { threw = true; }
+    report('deleting comments of an already-deleted post does not error', !threw);
+    report('no post doc is resurrected by the delete trigger', !(await postRef.get()).exists);
+    report('bookkeeping markers exist only for counted comments', markers.size === 6,
+      `markers: ${markers.size}`);
+  }
+
   console.log(`\n${pass} passed, ${fail} failed`);
   if (failures.length) console.log('Failed:', failures.join(', '));
   process.exit(fail > 0 ? 1 : 0);

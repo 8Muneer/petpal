@@ -1,0 +1,302 @@
+// Phase A security regression suite: one block per vulnerability fixed in the
+// fix/phase-a-security-hotfixes branch, each testing both the authorized path
+// (must keep working) and the attack (must be denied). Runs against the real
+// firestore.rules + storage.rules. Run with `npm run test:phasea` from
+// functions/, or `npm test` for the full suite.
+
+import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
+import { readFileSync } from 'fs';
+import {
+  setDoc, doc, addDoc, updateDoc, deleteDoc, getDoc, getDocs, collection, writeBatch,
+  arrayUnion, arrayRemove, serverTimestamp, query, where, orderBy, limit, getCountFromServer,
+} from 'firebase/firestore';
+import { ref, uploadBytes, getBytes, deleteObject } from 'firebase/storage';
+
+const testEnv = await initializeTestEnvironment({
+  projectId: 'petpal-platform',
+  firestore: { rules: readFileSync('firestore.rules', 'utf8') },
+  storage: { rules: readFileSync('storage.rules', 'utf8') },
+});
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+
+async function check(name, fn) {
+  try {
+    await fn();
+    pass++;
+    console.log('PASS:', name);
+  } catch (e) {
+    fail++;
+    failures.push(name);
+    console.log('FAIL:', name, '—', e.message);
+  }
+}
+
+const db = (uid) => testEnv.authenticatedContext(uid).firestore();
+const store = (uid, claims = {}) => testEnv.authenticatedContext(uid, claims).storage();
+const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+const asImage = { contentType: 'image/jpeg' };
+
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  const d = context.firestore();
+  await setDoc(doc(d, 'users/admin1'), { role: 'admin', name: 'Admin' });
+  await setDoc(doc(d, 'users/alice'), { role: 'petOwner', name: 'Alice', isActive: true });
+  await setDoc(doc(d, 'users/bob'), { role: 'petOwner', name: 'Bob', isActive: false });
+});
+
+// ── SEC-1 partial containment: get one profile yes, list the collection no ──
+
+await check('[SEC-1] signed-in user can read a single profile by uid', async () => {
+  await assertSucceeds(getDoc(doc(db('bob'), 'users/alice')));
+});
+await check('[SEC-1] user can read their own profile', async () => {
+  await assertSucceeds(getDoc(doc(db('alice'), 'users/alice')));
+});
+await check('[SEC-1] signed-out visitor cannot read a profile', async () => {
+  await assertFails(getDoc(doc(testEnv.unauthenticatedContext().firestore(), 'users/alice')));
+});
+await check('[SEC-1] non-admin cannot list the users collection', async () => {
+  await assertFails(getDocs(collection(db('mallory'), 'users')));
+});
+await check('[SEC-1] non-admin cannot query users by field', async () => {
+  await assertFails(getDocs(query(collection(db('mallory'), 'users'), where('role', '==', 'serviceProvider'))));
+});
+await check('[SEC-1] non-admin cannot page through users', async () => {
+  await assertFails(getDocs(query(collection(db('mallory'), 'users'), orderBy('name'), limit(1))));
+});
+await check('[SEC-1] non-admin cannot count users', async () => {
+  await assertFails(getCountFromServer(collection(db('mallory'), 'users')));
+});
+await check('[SEC-1] admin user directory (list ordered by name) still works', async () => {
+  await assertSucceeds(getDocs(query(collection(db('admin1'), 'users'), orderBy('name'))));
+});
+await check('[SEC-1] admin dashboard user count still works', async () => {
+  await assertSucceeds(getCountFromServer(collection(db('admin1'), 'users')));
+});
+await check('[SEC-1] users\' pets are unaffected (own pets list)', async () => {
+  await assertSucceeds(getDocs(query(collection(db('alice'), 'users/alice/pets'), orderBy('createdAt'))));
+});
+
+// ── A2: walk/sitting requests can only be created by their real owner ───────
+
+for (const col of ['walk_requests', 'sitting_requests']) {
+  await check(`[A2] owner creates own ${col} as open`, async () => {
+    await assertSucceeds(addDoc(collection(db('alice'), col), {
+      ownerUid: 'alice', ownerName: 'Alice', status: 'open', createdAt: serverTimestamp(),
+    }));
+  });
+  await check(`[A2] cannot create ${col} in someone else's name`, async () => {
+    await assertFails(addDoc(collection(db('mallory'), col), {
+      ownerUid: 'alice', ownerName: 'Alice', status: 'open',
+    }));
+  });
+  await check(`[A2] cannot create ${col} with a non-open status`, async () => {
+    await assertFails(addDoc(collection(db('alice'), col), { ownerUid: 'alice', status: 'closed' }));
+  });
+  await check(`[A2] admin demo seeding of a mock ${col} still works`, async () => {
+    await assertSucceeds(addDoc(collection(db('admin1'), col), {
+      ownerUid: 'mock_owner_1', status: 'open', isMock: true,
+    }));
+  });
+  await check(`[A2] non-admin cannot use the isMock path to impersonate on ${col}`, async () => {
+    await assertFails(addDoc(collection(db('mallory'), col), {
+      ownerUid: 'alice', status: 'open', isMock: true,
+    }));
+  });
+}
+
+// ── A4: post integrity (likes, author, comment count) ───────────────────────
+
+await check('[A4] author creates a post with no likes and zero comments', async () => {
+  await assertSucceeds(setDoc(doc(db('alice'), 'posts/p1'), {
+    authorUid: 'alice', content: 'hi', type: 'post', imageUrls: [], likes: [], commentCount: 0,
+    createdAt: serverTimestamp(),
+  }));
+});
+await check('[A4] cannot create a post with pre-filled likes', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'posts/p2'), {
+    authorUid: 'alice', content: 'x', likes: ['u1', 'u2', 'u3'], commentCount: 0,
+  }));
+});
+await check('[A4] cannot create a post with a fake comment count', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'posts/p3'), {
+    authorUid: 'alice', content: 'x', likes: [], commentCount: 99,
+  }));
+});
+await check('[A4] another user likes the post (own uid only)', async () => {
+  await assertSucceeds(updateDoc(doc(db('bob'), 'posts/p1'), { likes: arrayUnion('bob') }));
+});
+await check('[A4] liking twice is a harmless no-op', async () => {
+  await assertSucceeds(updateDoc(doc(db('bob'), 'posts/p1'), { likes: arrayUnion('bob') }));
+});
+await check('[A4] cannot add someone else\'s like', async () => {
+  await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { likes: arrayUnion('carol') }));
+});
+await check('[A4] cannot remove someone else\'s like', async () => {
+  await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { likes: arrayRemove('bob') }));
+});
+await check('[A4] cannot wipe all likes', async () => {
+  await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { likes: [] }));
+});
+await check('[A4] another user unlikes (own uid only)', async () => {
+  await assertSucceeds(updateDoc(doc(db('bob'), 'posts/p1'), { likes: arrayRemove('bob') }));
+});
+await check('[A4] non-author cannot set the comment count', async () => {
+  await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { commentCount: 500 }));
+});
+await check('[A4] author edits their post content', async () => {
+  await assertSucceeds(updateDoc(doc(db('alice'), 'posts/p1'), { content: 'edited', imageUrls: [] }));
+});
+await check('[A4] author cannot reassign the post to another user', async () => {
+  await assertFails(updateDoc(doc(db('alice'), 'posts/p1'), { authorUid: 'bob' }));
+});
+await check('[A4] author cannot set the comment count', async () => {
+  await assertFails(updateDoc(doc(db('alice'), 'posts/p1'), { commentCount: 50 }));
+});
+await check('[A4] author cannot add fake likes to their own post', async () => {
+  await assertFails(updateDoc(doc(db('alice'), 'posts/p1'), { likes: ['x', 'y', 'z'] }));
+});
+await check('[A4] clients cannot forge or read comment-counter markers', async () => {
+  await assertFails(setDoc(doc(db('mallory'), 'posts/p1/countedComments/fake1'), { countedAt: 1 }));
+  await assertFails(getDoc(doc(db('alice'), 'posts/p1/countedComments/fake1')));
+});
+await check('[A4] any user can still comment', async () => {
+  await assertSucceeds(addDoc(collection(db('bob'), 'posts/p1/comments'), {
+    authorUid: 'bob', text: 'nice', createdAt: serverTimestamp(),
+  }));
+});
+
+// ── A5: users cannot undo a ban or mark themselves as demo data ─────────────
+
+await check('[A5] banned user cannot reactivate themselves', async () => {
+  await assertFails(updateDoc(doc(db('bob'), 'users/bob'), { isActive: true }));
+});
+await check('[A5] user cannot change their own isActive at all', async () => {
+  await assertFails(updateDoc(doc(db('alice'), 'users/alice'), { isActive: false }));
+});
+await check('[A5] admin can still ban and unban', async () => {
+  await assertSucceeds(updateDoc(doc(db('admin1'), 'users/bob'), { isActive: true }));
+  await assertSucceeds(updateDoc(doc(db('admin1'), 'users/bob'), { isActive: false }));
+});
+await check('[A5] user cannot mark their own doc as mock', async () => {
+  await assertFails(updateDoc(doc(db('alice'), 'users/alice'), { isMock: true }));
+});
+await check('[A5] user cannot sign up as a mock doc', async () => {
+  await assertFails(setDoc(doc(db('newbie'), 'users/newbie'), { role: 'petOwner', isMock: true }));
+});
+await check('[A5] user can still edit their own profile', async () => {
+  await assertSucceeds(updateDoc(doc(db('alice'), 'users/alice'), { name: 'Alice K', bio: 'dogs!' }));
+});
+await check('[A5] push token registration still works', async () => {
+  await assertSucceeds(setDoc(doc(db('alice'), 'users/alice'), { fcmTokens: arrayUnion('tok1') }, { merge: true }));
+});
+
+// ── A6: conversations are exactly the two people in their ID ────────────────
+
+const convo = (a, b, extra = {}) => ({
+  participants: [a, b], participantNames: { [a]: 'A', [b]: 'B' },
+  lastMessage: '', lastMessageAt: serverTimestamp(), unreadCounts: { [a]: 0, [b]: 0 }, ...extra,
+});
+await check('[A6] two-person conversation with the matching ID is created', async () => {
+  await assertSucceeds(setDoc(doc(db('alice'), 'conversations/alice_bob'), convo('alice', 'bob')));
+});
+await check('[A6] either participant order matches the ID', async () => {
+  await assertSucceeds(setDoc(doc(db('carol'), 'conversations/alice_carol'), convo('carol', 'alice')));
+});
+await check('[A6] cannot create a group with a third person', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'conversations/alice_dave'), {
+    ...convo('alice', 'dave'), participants: ['alice', 'dave', 'eve'],
+  }));
+});
+await check('[A6] cannot create a conversation whose ID names other people', async () => {
+  await assertFails(setDoc(doc(db('mallory'), 'conversations/alice_bob2'), convo('mallory', 'bob2')));
+});
+await check('[A6] cannot create a conversation with yourself twice', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'conversations/alice_alice'), convo('alice', 'alice')));
+});
+await check('[A6] participants can still message each other', async () => {
+  await assertSucceeds(addDoc(collection(db('bob'), 'conversations/alice_bob/messages'), {
+    senderId: 'bob', text: 'hey', timestamp: serverTimestamp(),
+  }));
+});
+
+// ── A7: admin moderation can remove reported content ────────────────────────
+
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  const d = context.firestore();
+  await setDoc(doc(d, 'posts/bad1'), { authorUid: 'alice', content: 'spam', likes: [], commentCount: 0 });
+  await setDoc(doc(d, 'posts/bad2'), { authorUid: 'alice', content: 'spam2', likes: [], commentCount: 0 });
+  await setDoc(doc(d, 'posts/p1/comments/c1'), { authorUid: 'bob', text: 'abuse' });
+  await setDoc(doc(d, 'conversations/alice_bob/messages/m1'), { senderId: 'bob', text: 'threat' });
+  await setDoc(doc(d, 'reports/r1'), { reporterId: 'alice', targetId: 'bad1', type: 'post', status: 'open' });
+});
+
+await check('[A7] admin removes a reported post (report + delete in one batch)', async () => {
+  const d = db('admin1');
+  const batch = writeBatch(d);
+  batch.update(doc(d, 'reports/r1'), { status: 'resolved', resolvedBy: 'admin1', resolvedAt: serverTimestamp() });
+  batch.delete(doc(d, 'posts/bad1'));
+  await assertSucceeds(batch.commit());
+});
+await check('[A7] admin removes a reported comment', async () => {
+  await assertSucceeds(deleteDoc(doc(db('admin1'), 'posts/p1/comments/c1')));
+});
+await check('[A7] admin removes a reported message', async () => {
+  await assertSucceeds(deleteDoc(doc(db('admin1'), 'conversations/alice_bob/messages/m1')));
+});
+await check('[A7] admin still cannot read private messages', async () => {
+  await assertFails(getDoc(doc(db('admin1'), 'conversations/alice_bob')));
+});
+await check('[A7] a regular user cannot delete someone else\'s post', async () => {
+  await assertFails(deleteDoc(doc(db('mallory'), 'posts/bad2')));
+});
+await check('[A7] admin still cannot delete a user document', async () => {
+  await assertFails(deleteDoc(doc(db('admin1'), 'users/alice')));
+});
+
+// ── A3: feed images live under the uploader's own folder ────────────────────
+
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  const s = context.storage();
+  await uploadBytes(ref(s, 'post_images/legacyPost_1_0'), jpeg, asImage);
+  await uploadBytes(ref(s, 'walk_services/legacy.jpg'), jpeg, asImage);
+});
+
+await check('[A3] user uploads a feed image to their own folder', async () => {
+  await assertSucceeds(uploadBytes(ref(store('alice'), 'post_images/alice/p1_1_0'), jpeg, asImage));
+});
+await check('[A3] user cannot upload into someone else\'s folder', async () => {
+  await assertFails(uploadBytes(ref(store('mallory'), 'post_images/alice/p1_1_0'), jpeg, asImage));
+});
+await check('[A3] user deletes their own feed image', async () => {
+  await assertSucceeds(uploadBytes(ref(store('alice'), 'post_images/alice/p1_2_0'), jpeg, asImage));
+  await assertSucceeds(deleteObject(ref(store('alice'), 'post_images/alice/p1_2_0')));
+});
+await check('[A3] user cannot delete someone else\'s feed image', async () => {
+  await assertFails(deleteObject(ref(store('mallory'), 'post_images/alice/p1_1_0')));
+});
+await check('[A3] feed images must still be images', async () => {
+  await assertFails(uploadBytes(ref(store('alice'), 'post_images/alice/x'), jpeg, { contentType: 'text/html' }));
+});
+await check('[A3] old flat-path feed images stay readable', async () => {
+  await assertSucceeds(getBytes(ref(store('bob'), 'post_images/legacyPost_1_0')));
+});
+await check('[A3] old flat-path feed images cannot be overwritten', async () => {
+  await assertFails(uploadBytes(ref(store('mallory'), 'post_images/legacyPost_1_0'), jpeg, asImage));
+});
+await check('[A3] unused walk_services path is no longer writable', async () => {
+  await assertFails(uploadBytes(ref(store('mallory'), 'walk_services/legacy.jpg'), jpeg, asImage));
+});
+await check('[A3] unused sitting_services path is no longer writable', async () => {
+  await assertFails(uploadBytes(ref(store('mallory'), 'sitting_services/new.jpg'), jpeg, asImage));
+});
+await check('[A3] existing walk_services files stay readable', async () => {
+  await assertSucceeds(getBytes(ref(store('bob'), 'walk_services/legacy.jpg')));
+});
+
+console.log(`\n${pass} passed, ${fail} failed`);
+if (failures.length) console.log('Failed:', failures.join(', '));
+await testEnv.cleanup();
+process.exit(fail > 0 ? 1 : 0);
