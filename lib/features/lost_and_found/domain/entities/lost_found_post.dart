@@ -4,7 +4,9 @@ enum LostFoundType { lost, found }
 
 enum LostFoundStatus { active, resolved }
 
-enum MatchingStatus { pending, searching, done }
+/// `limited`: the reporter used up today's automatic AI matching runs, so the
+/// post was saved without being sent to the AI (server-side quota).
+enum MatchingStatus { pending, searching, done, limited }
 
 class MatchFeature extends Equatable {
   final String featureName;

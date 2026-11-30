@@ -111,6 +111,9 @@ class LostFoundPostModel extends LostFoundPost {
       case 'done':
         matchingStatus = MatchingStatus.done;
         break;
+      case 'limited':
+        matchingStatus = MatchingStatus.limited;
+        break;
       default:
         matchingStatus = MatchingStatus.pending;
     }

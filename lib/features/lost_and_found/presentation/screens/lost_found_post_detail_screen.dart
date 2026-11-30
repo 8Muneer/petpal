@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:petpal/core/theme/app_theme.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/core/widgets/report_content_dialog.dart';
 import 'package:petpal/features/admin/domain/entities/report_model.dart';
 import 'package:petpal/features/lost_and_found/domain/entities/lost_found_post.dart';
@@ -41,9 +42,20 @@ class _LostFoundPostDetailScreenState
 
   Future<void> _rerunMatching(LostFoundPost post) async {
     setState(() => _isRerunning = true);
-    final fn = ref.read(rerunMatchingProvider);
-    await fn(post);
-    if (mounted) setState(() => _isRerunning = false);
+    try {
+      await ref.read(rerunMatchingProvider)(post);
+    } catch (e) {
+      // e.g. the daily re-run limit — explain it instead of spinning forever.
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(callableErrorMessage(e,
+              fallback: 'החיפוש החוזר נכשל. נסה/י שוב מאוחר יותר.')),
+          behavior: SnackBarBehavior.floating,
+        ));
+      }
+    } finally {
+      if (mounted) setState(() => _isRerunning = false);
+    }
   }
 
   @override
@@ -313,6 +325,12 @@ class _LostFoundPostDetailScreenState
           switchInCurve: Curves.easeOut,
           child: isSearching || _isRerunning
               ? const _SearchingIndicator(key: ValueKey('searching'))
+              : post.matchingStatus == MatchingStatus.limited &&
+                      post.matches.isEmpty
+                  ? _LimitedState(
+                      key: const ValueKey('limited'),
+                      onRerun: isOwner ? () => _rerunMatching(post) : null,
+                    )
               : post.matchingStatus == MatchingStatus.done &&
                       post.matches.isEmpty
                   ? _NoMatchesState(
@@ -569,6 +587,50 @@ class _PendingState extends StatelessWidget {
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The reporter used up today's automatic AI matching runs, so this post was
+/// saved but not searched. Never auto-retried (that would spend the separate
+/// re-run quota on every visit); the owner can retry by hand.
+class _LimitedState extends StatelessWidget {
+  final VoidCallback? onRerun;
+  const _LimitedState({super.key, this.onRerun});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.warning.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.warning.withValues(alpha: 0.3)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.schedule_rounded, color: AppColors.warning, size: 20),
+          const SizedBox(width: 12),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('חיפוש ה-AI נדחה למחר',
+                    style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.warning,
+                        fontSize: 14)),
+                SizedBox(height: 2),
+                Text('הגעת למכסת החיפושים האוטומטיים להיום. הדיווח פורסם ונראה לכולם.',
+                    style: TextStyle(fontSize: 12, color: AppColors.textMuted)),
+              ],
+            ),
+          ),
+          if (onRerun != null)
+            TextButton(onPressed: onRerun, child: const Text('נסה/י שוב')),
         ],
       ),
     );

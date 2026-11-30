@@ -70,11 +70,12 @@ class LostFoundRemoteDatasource {
   }
 
   Future<void> updateMatchingStatus(String postId, MatchingStatus status) async {
-    final value = status == MatchingStatus.searching
-        ? 'searching'
-        : status == MatchingStatus.done
-            ? 'done'
-            : 'pending';
+    final value = switch (status) {
+      MatchingStatus.searching => 'searching',
+      MatchingStatus.done => 'done',
+      MatchingStatus.limited => 'limited',
+      MatchingStatus.pending => 'pending',
+    };
     await _col.doc(postId).update({'matchingStatus': value});
   }
 
