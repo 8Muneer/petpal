@@ -3,6 +3,11 @@ const admin = require('firebase-admin');
 
 admin.initializeApp();
 
+const protections = require('./protections');
+
+/** runWith options for every function that calls Gemini: key from Secret Manager, bounded scale. */
+const AI_RUNTIME = { secrets: [protections.GEMINI_SECRET], memory: '512MB' };
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Lost & Found — constants
 // ─────────────────────────────────────────────────────────────────────────────
@@ -292,14 +297,20 @@ function bookingsConflict(a, b) {
 //  'accepted'/'awaitingConfirmation' count as busy — a mere 'pending' request
 //  isn't a commitment and shouldn't block other owners from requesting the slot.
 // ─────────────────────────────────────────────────────────────────────────────
-exports.checkProviderAvailability = functions.https.onCall(async (data, context) => {
+exports.checkProviderAvailability = functions
+  .runWith({ maxInstances: 20 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'checkProviderAvailability');
   const providerUid = data && data.providerUid;
-  if (!providerUid) {
+  if (!protections.isValidDocId(providerUid)) {
     throw new functions.https.HttpsError('invalid-argument', 'providerUid is required.');
   }
+  // Each call reads all of a provider's bookings — rate-limited so it can't
+  // be used to run up read costs.
+  await protections.consumeQuota(context.auth.uid, 'checkProviderAvailability');
 
   const millisToDate = (m) => typeof m === 'number' ? new Date(m) : null;
   const requested = {
@@ -392,17 +403,22 @@ exports.expireStaleBookings = functions.pubsub
 
 const PET_TYPE_HE = { dog: 'כלב', cat: 'חתול', other: 'אחר' };
 
-exports.acceptServiceApplication = functions.https.onCall(async (data, context) => {
+exports.acceptServiceApplication = functions
+  .runWith({ maxInstances: 20 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'acceptServiceApplication');
   const requestType = data && data.requestType;
   const requestId = data && data.requestId;
   const providerUid = data && data.providerUid;
-  if (!['walk', 'sitting'].includes(requestType) || !requestId || !providerUid) {
+  if (!['walk', 'sitting'].includes(requestType) ||
+      !protections.isValidDocId(requestId) || !protections.isValidDocId(providerUid)) {
     throw new functions.https.HttpsError(
       'invalid-argument', 'requestType, requestId and providerUid are required.');
   }
+  await protections.consumeQuota(context.auth.uid, 'acceptServiceApplication');
 
   const db = admin.firestore();
   const requestRef = db.collection(`${requestType}_requests`).doc(requestId);
@@ -738,32 +754,48 @@ async function deleteCollectionBatch(db, query, resolve) {
 //  rerunLostFoundMatching — Callable, lets the owner request a fresh run.
 //  compareLostFoundPair   — Callable, powers the manual AI Compare screen.
 //
-//  The Gemini key lives in Firebase secret GEMINI_KEY and is never shipped in
-//  the client binary.  Set it once:
-//    firebase functions:secrets:set GEMINI_KEY
+//  The Gemini key lives in Secret Manager (secret GEMINI_API_KEY, exposed only
+//  to the functions that declare it in AI_RUNTIME) and is never shipped in the
+//  client binary. Set it once:
+//    firebase functions:secrets:set GEMINI_API_KEY
+//
+//  Every AI path is rate-limited per user and against a global daily budget
+//  (functions/protections.js), and only ever downloads this project's own
+//  Lost & Found Storage images.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Auto-matching: fires whenever a new lost_found_post document is created. */
 exports.onLostFoundCreate = functions
-  .runWith({})
+  .runWith({ ...AI_RUNTIME, maxInstances: 10, timeoutSeconds: 300 })
   .firestore.document('lost_found_posts/{docId}')
   .onCreate(async (snap, context) => {
     const docId = context.params.docId;
     const post = snap.data() || {};
 
     if (post.isMock === true) return null;
-    if (!post.imageUrl) {
+    if (!post.imageUrl || !protections.isAllowedImageUrl(post.imageUrl)) {
+      // No image, or not one of our own Storage uploads — nothing safe to match.
       await _setMatchingStatus(docId, 'done');
+      return null;
+    }
+
+    // Each reporter gets a few automatic matching runs per day; beyond that
+    // the post is saved normally but not sent to Gemini ('limited').
+    try {
+      await protections.consumeQuota(post.reporterUid, 'lostFoundAutoMatch');
+    } catch (err) {
+      if (err.code !== 'resource-exhausted') throw err;
+      await _setMatchingStatus(docId, 'limited');
       return null;
     }
 
     await _setMatchingStatus(docId, 'searching');
 
     try {
-      await _runMatchingPipeline(docId, post, process.env.GEMINI_KEY);
+      await _runMatchingPipeline(docId, post, protections.geminiKey());
       await _setMatchingStatus(docId, 'done');
     } catch (err) {
-      console.error('[LostFound] onLostFoundCreate failed for', docId, err);
+      console.error('[LostFound] onLostFoundCreate failed for', docId, err.message);
       await _setMatchingStatus(docId, 'pending');
     }
 
@@ -772,12 +804,15 @@ exports.onLostFoundCreate = functions
 
 /** Re-run callable: owner calls this to retry matching on an existing post. */
 exports.rerunLostFoundMatching = functions
-  .runWith({})
+  .runWith({ ...AI_RUNTIME, maxInstances: 5, timeoutSeconds: 300 })
   .https.onCall(async (data, context) => {
     if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
+    await protections.checkAppCheck(context, 'rerunLostFoundMatching');
 
     const postId = data && data.postId;
-    if (!postId) throw new functions.https.HttpsError('invalid-argument', 'postId is required.');
+    if (!protections.isValidDocId(postId)) {
+      throw new functions.https.HttpsError('invalid-argument', 'postId is required.');
+    }
 
     const db = admin.firestore();
     const snap = await db.collection('lost_found_posts').doc(postId).get();
@@ -787,7 +822,12 @@ exports.rerunLostFoundMatching = functions
     if (post.reporterUid !== context.auth.uid) {
       throw new functions.https.HttpsError('permission-denied', 'Only the reporter can re-run matching.');
     }
-    if (!post.imageUrl) throw new functions.https.HttpsError('failed-precondition', 'Post has no image.');
+    if (!post.imageUrl || !protections.isAllowedImageUrl(post.imageUrl)) {
+      throw new functions.https.HttpsError('failed-precondition', 'Post has no usable image.');
+    }
+
+    const key = protections.geminiKey();
+    await protections.consumeQuota(context.auth.uid, 'rerunLostFoundMatching');
 
     // Clear stale matches from previous run
     await db.collection('lost_found_posts').doc(postId).update({
@@ -796,7 +836,7 @@ exports.rerunLostFoundMatching = functions
     });
 
     try {
-      await _runMatchingPipeline(postId, post, process.env.GEMINI_KEY);
+      await _runMatchingPipeline(postId, post, key);
       await _setMatchingStatus(postId, 'done');
     } catch (err) {
       console.error('[LostFound] rerun failed for', postId, err);
@@ -807,14 +847,20 @@ exports.rerunLostFoundMatching = functions
     return { success: true };
   });
 
-/** Manual compare callable: powers the AI Compare screen for any two posts. */
+/**
+ * Manual compare callable: powers the AI Compare screen. The caller must be
+ * the reporter of at least one of the two posts — comparing your own report
+ * against a candidate is the feature; comparing two strangers' posts isn't,
+ * and would let anyone spend AI budget on arbitrary pairs.
+ */
 exports.compareLostFoundPair = functions
-  .runWith({})
+  .runWith({ ...AI_RUNTIME, maxInstances: 10, timeoutSeconds: 120 })
   .https.onCall(async (data, context) => {
     if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
+    await protections.checkAppCheck(context, 'compareLostFoundPair');
 
     const { postId1, postId2 } = data || {};
-    if (!postId1 || !postId2) {
+    if (!protections.isValidDocId(postId1) || !protections.isValidDocId(postId2) || postId1 === postId2) {
       throw new functions.https.HttpsError('invalid-argument', 'postId1 and postId2 are required.');
     }
 
@@ -831,12 +877,21 @@ exports.compareLostFoundPair = functions
     const post1 = snap1.data();
     const post2 = snap2.data();
 
-    if (!post1.imageUrl || !post2.imageUrl) {
+    const uid = context.auth.uid;
+    if (post1.reporterUid !== uid && post2.reporterUid !== uid) {
+      throw new functions.https.HttpsError(
+        'permission-denied', 'You can only compare against your own report.', { reason: 'not_owner' });
+    }
+
+    if (!protections.isAllowedImageUrl(post1.imageUrl) || !protections.isAllowedImageUrl(post2.imageUrl)) {
       throw new functions.https.HttpsError('failed-precondition', 'Both posts must have images.');
     }
 
+    const key = protections.geminiKey();
+    await protections.consumeQuota(uid, 'compareLostFoundPair');
+
     const daysElapsed = _daysBetween(post1.createdAt, post2.createdAt);
-    const result = await _callGemini(post1.imageUrl, post2.imageUrl, process.env.GEMINI_KEY, daysElapsed);
+    const result = await _callGemini(post1.imageUrl, post2.imageUrl, key, daysElapsed);
     if (!result) throw new functions.https.HttpsError('internal', 'Gemini comparison failed.');
 
     return {
@@ -977,12 +1032,12 @@ async function _getEmbedding(text, geminiKey) {
   if (!text || !text.trim()) return null;
 
   const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:embedContent?key=${geminiKey}`;
+    `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:embedContent`;
 
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: protections.geminiHeaders(geminiKey),
       body: JSON.stringify({
         model: `models/${EMBEDDING_MODEL}`,
         content: { parts: [{ text }] },
@@ -1049,7 +1104,7 @@ async function _compareAll(postId, post, candidates, geminiKey) {
  */
 async function _callGemini(imageUrl1, imageUrl2, geminiKey, daysElapsed) {
   const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`;
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 
   const [bytes1, bytes2] = await Promise.all([
     _downloadImageBase64(imageUrl1),
@@ -1096,7 +1151,7 @@ async function _callGemini(imageUrl1, imageUrl2, geminiKey, daysElapsed) {
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: protections.geminiHeaders(geminiKey),
         body,
         signal: AbortSignal.timeout(90_000),
       });
@@ -1245,18 +1300,32 @@ function _daysBetween(ts1, ts2) {
   return Math.round(Math.abs(d2.getTime() - d1.getTime()) / 86_400_000);
 }
 
-/** Downloads an image and returns it as a base64 string, or null on failure. */
+/** Same 10 MB cap storage.rules puts on uploads. */
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Downloads one of our own Lost & Found Storage images as base64, or null.
+ * Candidates' imageUrl fields are client-written too, so the allowlist is
+ * checked here for every download, not only at the callables. Redirects are
+ * refused so an allowed URL can't bounce the request elsewhere.
+ */
 async function _downloadImageBase64(url) {
+  if (!protections.isAllowedImageUrl(url)) {
+    console.warn('[LostFound] Refused to download a non-Storage image URL');
+    return null;
+  }
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30_000) });
     if (!res.ok) {
-      console.warn('[LostFound] Image download failed', res.status, url);
+      console.warn('[LostFound] Image download failed', res.status);
       return null;
     }
+    if (Number(res.headers.get('content-length') || 0) > MAX_IMAGE_BYTES) return null;
     const buffer = await res.arrayBuffer();
+    if (buffer.byteLength > MAX_IMAGE_BYTES) return null;
     return Buffer.from(buffer).toString('base64');
   } catch (err) {
-    console.warn('[LostFound] Image download error:', err.message, url);
+    console.warn('[LostFound] Image download error:', err.message);
     return null;
   }
 }
@@ -1286,10 +1355,13 @@ function _sleep(ms) {
 
 const TRIAGE_ACTIONS = ['delete', 'dismiss', 'escalate'];
 
-exports.triageReport = functions.https.onCall(async (data, context) => {
+exports.triageReport = functions
+  .runWith({ ...AI_RUNTIME, maxInstances: 5, timeoutSeconds: 60 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'triageReport');
 
   // Admin-only — mirrors the moderation queue's own access control.
   const callerSnap = await admin.firestore()
@@ -1302,16 +1374,13 @@ exports.triageReport = functions.https.onCall(async (data, context) => {
   const type = (data && data.type) ? String(data.type) : '';
   const reason = (data && data.reason) ? String(data.reason) : '';
   const content = (data && data.content) ? String(data.content) : '';
-  if (!type || !reason) {
+  if (!type || !reason || type.length > 32 || reason.length > 500 || content.length > 10_000) {
     throw new functions.https.HttpsError(
       'invalid-argument', 'type and reason are required.');
   }
 
-  const geminiKey = process.env.GEMINI_KEY;
-  if (!geminiKey) {
-    throw new functions.https.HttpsError(
-      'failed-precondition', 'GEMINI_KEY is not configured.');
-  }
+  const geminiKey = protections.geminiKey();
+  await protections.consumeQuota(context.auth.uid, 'triageReport');
 
   const hasContent = content.trim().length > 0;
   // Cap content length to keep the request small and cheap.
@@ -1342,7 +1411,7 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
 {"severity": 3, "category": "ספאם", "action": "dismiss", "rationale": "משפט קצר בעברית"}`;
 
   const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`;
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
   const body = JSON.stringify({
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: { temperature: 0.2 },
@@ -1352,7 +1421,7 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
   try {
     res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: protections.geminiHeaders(geminiKey),
       body,
       signal: AbortSignal.timeout(30_000),
     });
@@ -1411,10 +1480,14 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
 
 const ASSIGNABLE_ROLES = ['petOwner', 'serviceProvider', 'admin'];
 
-exports.setUserRole = functions.https.onCall(async (data, context) => {
+exports.setUserRole = functions
+  .runWith({ maxInstances: 5 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'setUserRole');
+  await protections.consumeQuota(context.auth.uid, 'setUserRole');
 
   const targetUid = data && data.targetUid;
   const newRole = data && data.newRole;
@@ -1512,10 +1585,14 @@ exports.setUserRole = functions.https.onCall(async (data, context) => {
 //  directory to display.
 // ─────────────────────────────────────────────────────────────────────────────
 
-exports.seedMockAdmins = functions.https.onCall(async (data, context) => {
+exports.seedMockAdmins = functions
+  .runWith({ maxInstances: 2 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'seedMockAdmins');
+  await protections.consumeQuota(context.auth.uid, 'seedMockAdmins');
 
   // Admin-only, like the seeding UI that calls it. Without this, any signed-in
   // user could write role:'admin' docs with arbitrary content.

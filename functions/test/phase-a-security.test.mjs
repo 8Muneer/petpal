@@ -79,6 +79,28 @@ await check('[SEC-1] users\' pets are unaffected (own pets list)', async () => {
   await assertSucceeds(getDocs(query(collection(db('alice'), 'users/alice/pets'), orderBy('createdAt'))));
 });
 
+// ── Phase B: usage counters and the App Check switch are server-only ───────
+
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'usage_limits/alice__2030-01-01'), { ops: { compareLostFoundPair: { count: 20 } } });
+  await setDoc(doc(context.firestore(), 'system/security'), { appCheckMode: 'enforce' });
+});
+await check('[B] user cannot read their own usage counters', async () => {
+  await assertFails(getDoc(doc(db('alice'), 'usage_limits/alice__2030-01-01')));
+});
+await check('[B] user cannot reset their usage counters', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'usage_limits/alice__2030-01-01'), { ops: {} }));
+  await assertFails(deleteDoc(doc(db('alice'), 'usage_limits/alice__2030-01-01')));
+});
+await check('[B] user cannot spend or reset the global AI budget', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'usage_limits/_global__2030-01-01'), { units: 0 }));
+});
+await check('[B] nobody (not even an admin) can switch App Check mode from the app', async () => {
+  await assertFails(setDoc(doc(db('admin1'), 'system/security'), { appCheckMode: 'off' }));
+  await assertFails(setDoc(doc(db('mallory'), 'system/security'), { appCheckMode: 'off' }));
+  await assertFails(getDoc(doc(db('mallory'), 'system/security')));
+});
+
 // ── A2: walk/sitting requests can only be created by their real owner ───────
 
 for (const col of ['walk_requests', 'sitting_requests']) {
