@@ -9,7 +9,7 @@
 
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
 import { readFileSync } from 'fs';
-import { ref, uploadBytes } from 'firebase/storage';
+import { ref, uploadBytes, getBytes } from 'firebase/storage';
 
 const testEnv = await initializeTestEnvironment({
   projectId: 'petpal-platform',
@@ -80,6 +80,50 @@ await check('image over 10MB is denied', async () => {
   const storage = testEnv.authenticatedContext('owner1', {}).storage();
   const big = new Uint8Array(10 * 1024 * 1024 + 1);
   await assertFails(uploadBytes(ref(storage, 'profile_images/owner1'), big, asImage));
+});
+
+// ── selfie_photos (liveness verification layer) ─────────────────────────────
+
+await check('provider uploads their own live selfie', async () => {
+  const storage = testEnv.authenticatedContext('provider1', {}).storage();
+  await assertSucceeds(uploadBytes(ref(storage, 'selfie_photos/provider1'), data, asImage));
+});
+
+await check('user cannot write someone else\'s selfie', async () => {
+  const storage = testEnv.authenticatedContext('rando', {}).storage();
+  await assertFails(uploadBytes(ref(storage, 'selfie_photos/provider1'), data, asImage));
+});
+
+await check('selfie must be an image', async () => {
+  const storage = testEnv.authenticatedContext('provider1', {}).storage();
+  await assertFails(uploadBytes(ref(storage, 'selfie_photos/provider1'), data, {
+    contentType: 'application/pdf',
+  }));
+});
+
+await check('owner can read their own selfie', async () => {
+  const storage = testEnv.authenticatedContext('provider1', {}).storage();
+  await assertSucceeds(getBytes(ref(storage, 'selfie_photos/provider1')));
+});
+
+await check('admin (role claim) can read a provider\'s selfie', async () => {
+  const storage = testEnv.authenticatedContext('admin1', { role: 'admin' }).storage();
+  await assertSucceeds(getBytes(ref(storage, 'selfie_photos/provider1')));
+});
+
+await check('other users cannot read a provider\'s selfie', async () => {
+  const storage = testEnv.authenticatedContext('rando', {}).storage();
+  await assertFails(getBytes(ref(storage, 'selfie_photos/provider1')));
+});
+
+await check('ID photo upload still works (regression sanity)', async () => {
+  const storage = testEnv.authenticatedContext('provider1', {}).storage();
+  await assertSucceeds(uploadBytes(ref(storage, 'id_photos/provider1'), data, asImage));
+});
+
+await check('other users cannot read a provider\'s ID photo', async () => {
+  const storage = testEnv.authenticatedContext('rando', {}).storage();
+  await assertFails(getBytes(ref(storage, 'id_photos/provider1')));
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

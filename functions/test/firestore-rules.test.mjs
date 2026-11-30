@@ -10,7 +10,7 @@
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
 import { readFileSync } from 'fs';
 import {
-  setDoc, doc, updateDoc, getDoc, getDocs, collection, query, where,
+  setDoc, doc, updateDoc, getDoc, getDocs, collection, query, where, writeBatch,
 } from 'firebase/firestore';
 
 const testEnv = await initializeTestEnvironment({
@@ -144,6 +144,109 @@ await check('admin reads any verification_request', async () => {
 await check('admin updates verification_request status', async () => {
   const db = testEnv.authenticatedContext('admin1').firestore();
   await assertSucceeds(updateDoc(doc(db, 'verification_requests/v1'), { status: 'approved', reviewedBy: 'admin1' }));
+});
+
+// ── verification_requests: liveness hardening ───────────────────────────────
+
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'verification_requests/v3'), {
+    userId: 'provider1', status: 'pending',
+    idPhotoUrl: 'https://x/id', selfieUrl: 'https://x/selfie',
+  });
+});
+
+await check('provider creates a full liveness request (exact signup payload)', async () => {
+  const db = testEnv.authenticatedContext('provider1').firestore();
+  await assertSucceeds(setDoc(doc(db, 'verification_requests/v4'), {
+    userId: 'provider1', userName: 'Dana', status: 'pending',
+    idPhotoUrl: 'https://x/id', selfieUrl: 'https://x/selfie',
+    documents: ['https://x/id', 'https://x/selfie'],
+    requestedAt: new Date(),
+  }));
+});
+
+await check('legacy request shape (no typed fields) is still accepted', async () => {
+  const db = testEnv.authenticatedContext('provider1').firestore();
+  await assertSucceeds(setDoc(doc(db, 'verification_requests/v5'), {
+    userId: 'provider1', status: 'pending', documents: ['https://x/id'], requestedAt: new Date(),
+  }));
+});
+
+await check('provider cannot create a request pre-approved', async () => {
+  const db = testEnv.authenticatedContext('provider1').firestore();
+  await assertFails(setDoc(doc(db, 'verification_requests/v6'), { userId: 'provider1', status: 'approved' }));
+});
+
+await check('provider cannot create a request with review fields set', async () => {
+  const db = testEnv.authenticatedContext('provider1').firestore();
+  await assertFails(setDoc(doc(db, 'verification_requests/v7'), {
+    userId: 'provider1', status: 'pending', reviewedBy: 'provider1',
+  }));
+});
+
+await check('user cannot create a request for someone else', async () => {
+  const db = testEnv.authenticatedContext('rando').firestore();
+  await assertFails(setDoc(doc(db, 'verification_requests/v8'), { userId: 'provider1', status: 'pending' }));
+});
+
+await check('provider cannot swap their selfie after submission', async () => {
+  const db = testEnv.authenticatedContext('provider1').firestore();
+  await assertFails(updateDoc(doc(db, 'verification_requests/v3'), { selfieUrl: 'https://x/other' }));
+});
+
+await check('provider cannot self-approve their own request', async () => {
+  const db = testEnv.authenticatedContext('provider1').firestore();
+  await assertFails(updateDoc(doc(db, 'verification_requests/v3'), { status: 'approved' }));
+});
+
+await check('provider can still read their own request', async () => {
+  const db = testEnv.authenticatedContext('provider1').firestore();
+  await assertSucceeds(getDoc(doc(db, 'verification_requests/v3')));
+});
+
+await check('admin can still query the pending queue', async () => {
+  const db = testEnv.authenticatedContext('admin1').firestore();
+  await assertSucceeds(getDocs(query(collection(db, 'verification_requests'), where('status', '==', 'pending'))));
+});
+
+await check('admin approve batch (request + users.isVerified) succeeds', async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), 'users/provider1'), { role: 'serviceProvider', name: 'Dana' });
+  });
+  const db = testEnv.authenticatedContext('admin1').firestore();
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'verification_requests/v3'), {
+    status: 'approved', notes: 'ok', reviewedBy: 'admin1', resolvedAt: new Date(),
+  });
+  batch.update(doc(db, 'users/provider1'), { isVerified: true });
+  await assertSucceeds(batch.commit());
+});
+
+await check('provider cannot set their own isVerified', async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), 'users/provider2'), { role: 'serviceProvider', isVerified: false });
+  });
+  const db = testEnv.authenticatedContext('provider2').firestore();
+  await assertFails(updateDoc(doc(db, 'users/provider2'), { isVerified: true }));
+});
+
+await check('provider cannot sign up already verified', async () => {
+  const db = testEnv.authenticatedContext('provider3').firestore();
+  await assertFails(setDoc(doc(db, 'users/provider3'), { role: 'serviceProvider', isVerified: true }));
+});
+
+await check('signup payload (isVerified: false, merge) still works', async () => {
+  const db = testEnv.authenticatedContext('provider4').firestore();
+  await assertSucceeds(setDoc(doc(db, 'users/provider4'), {
+    uid: 'provider4', name: 'Noa', email: 'n@x.com', phone: '050',
+    role: 'serviceProvider', isVerified: false,
+    createdAt: new Date(), updatedAt: new Date(),
+  }, { merge: true }));
+});
+
+await check('verified provider can still edit their profile (isVerified untouched)', async () => {
+  const db = testEnv.authenticatedContext('provider1').firestore();
+  await assertSucceeds(updateDoc(doc(db, 'users/provider1'), { name: 'Dana K', bio: 'hi' }));
 });
 
 // ── reports / content moderation (Phase 6b regression fix) ──────────────────
