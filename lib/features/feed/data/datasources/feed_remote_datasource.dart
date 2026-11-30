@@ -48,12 +48,11 @@ class FeedRemoteDatasource {
     });
   }
 
+  // commentCount is maintained server-side by the onCommentCreate /
+  // onCommentDelete Cloud Functions; firestore.rules reject client writes to it.
   Future<void> addComment(String postId, Map<String, dynamic> data) async {
     data['createdAt'] = FieldValue.serverTimestamp();
     await _postsRef.doc(postId).collection('comments').add(data);
-    await _postsRef.doc(postId).update({
-      'commentCount': FieldValue.increment(1),
-    });
   }
 
   Future<FeedPostModel?> getPost(String postId) async {

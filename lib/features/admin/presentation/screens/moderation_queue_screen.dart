@@ -428,15 +428,26 @@ class _ClusterCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 12),
+                // A reported user isn't content to delete — deleting their
+                // profile doc would break the account, not remove the person.
+                // Resolve the report and act on the user from the user
+                // directory (block/unblock) instead.
                 Expanded(
-                  child: ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppColors.error,
-                      foregroundColor: Colors.white,
-                    ),
-                    onPressed: () => onResolve(ReportStatus.resolved, true),
-                    child: const Text('מחק תוכן'),
-                  ),
+                  child: primary.type == ReportType.user
+                      ? ElevatedButton(
+                          onPressed: () =>
+                              onResolve(ReportStatus.resolved, false),
+                          child: const Text('סמן כטופל'),
+                        )
+                      : ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.error,
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: () =>
+                              onResolve(ReportStatus.resolved, true),
+                          child: const Text('מחק תוכן'),
+                        ),
                 ),
               ],
             ),

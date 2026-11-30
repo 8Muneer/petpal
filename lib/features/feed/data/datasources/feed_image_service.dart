@@ -20,21 +20,15 @@ class FeedImageService {
     );
   }
 
-  Future<String> uploadPostImage(String postId, XFile file) async {
-    final ref = _storage.ref().child('post_images/$postId');
-    await ref.putData(
-      await file.readAsBytes(),
-      SettableMetadata(contentType: 'image/jpeg'),
-    );
-    return ref.getDownloadURL();
-  }
-
+  /// Uploads under `post_images/{uid}/` — storage.rules only let the uploader
+  /// write or delete files in their own folder.
   Future<List<String>> uploadPostImages(
-      String postId, List<XFile> files) async {
+      String uid, String postId, List<XFile> files) async {
     final urls = <String>[];
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     for (var i = 0; i < files.length; i++) {
-      final ref = _storage.ref().child('post_images/${postId}_${timestamp}_$i');
+      final ref =
+          _storage.ref().child('post_images/$uid/${postId}_${timestamp}_$i');
       await ref.putData(
         await files[i].readAsBytes(),
         SettableMetadata(contentType: 'image/jpeg'),
@@ -52,15 +46,6 @@ class FeedImageService {
       if (e.code != 'object-not-found') rethrow;
     } catch (_) {
       // Ignored if URL is not a valid Storage reference or other error
-    }
-  }
-
-  Future<void> deletePostImage(String postId) async {
-    final ref = _storage.ref().child('post_images/$postId');
-    try {
-      await ref.delete();
-    } on FirebaseException catch (e) {
-      if (e.code != 'object-not-found') rethrow;
     }
   }
 }

@@ -116,8 +116,8 @@ class _CreatePostScreenState extends ConsumerState<CreatePostScreen> {
         List<String> updatedUrls = List.from(_existingUrls);
         if (_newImages.isNotEmpty) {
           final imageService = ref.read(feedImageServiceProvider);
-          final newUrls =
-              await imageService.uploadPostImages(widget.post!.id, _newImages);
+          final newUrls = await imageService.uploadPostImages(
+              widget.post!.authorUid, widget.post!.id, _newImages);
           updatedUrls.addAll(newUrls);
         }
         await repo.updatePost(widget.post!.id, {
@@ -151,7 +151,8 @@ class _CreatePostScreenState extends ConsumerState<CreatePostScreen> {
       List<String> imageUrls = [];
       if (_type == PostType.post && _newImages.isNotEmpty) {
         final imageService = ref.read(feedImageServiceProvider);
-        imageUrls = await imageService.uploadPostImages(postId, _newImages);
+        imageUrls =
+            await imageService.uploadPostImages(user.uid, postId, _newImages);
       }
 
       await repo.createPost({

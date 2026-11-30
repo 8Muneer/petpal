@@ -168,8 +168,10 @@ class ModerationRepository {
           }
           break;
         case ReportType.user:
-          ref = _firestore.collection('users').doc(targetId);
-          break;
+          // Users are moderated by blocking (isActive), never by deleting
+          // their profile doc — firestore.rules deny that, and it would
+          // leave a signed-in account with no profile.
+          throw ArgumentError('A reported user cannot be deleted as content.');
       }
       if (ref != null) batch.delete(ref);
     }
