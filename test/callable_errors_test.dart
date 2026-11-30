@@ -20,6 +20,17 @@ void main() {
       expect(burst, contains('דקה'));
     });
 
+    test('a capacity refusal without a reason is transient, not a daily limit', () {
+      final busy = callableErrorMessage(_err('resource-exhausted'));
+      expect(busy, contains('רגע'));
+      expect(busy, isNot(contains('היומית')));
+    });
+
+    test('the AI kill switch reads as temporarily unavailable', () {
+      expect(callableErrorMessage(_err('failed-precondition', 'ai_disabled')),
+          contains('אינו זמין'));
+    });
+
     test('App Check rejection asks the user to update the app', () {
       expect(callableErrorMessage(_err('failed-precondition', 'app_check')),
           contains('עדכן'));

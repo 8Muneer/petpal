@@ -100,6 +100,14 @@ await check('[B] nobody (not even an admin) can switch App Check mode from the a
   await assertFails(setDoc(doc(db('mallory'), 'system/security'), { appCheckMode: 'off' }));
   await assertFails(getDoc(doc(db('mallory'), 'system/security')));
 });
+await check('[B] nobody can flip the AI kill switch or raise the AI budget from the app', async () => {
+  await assertFails(updateDoc(doc(db('admin1'), 'system/security'), { aiEnabled: true, aiDailyUnits: 2000 }));
+  await assertFails(updateDoc(doc(db('mallory'), 'system/security'), { aiDailyUnits: 2000 }));
+});
+await check('[B] users cannot pre-create or delete one-time AI claims', async () => {
+  await assertFails(setDoc(doc(db('mallory'), 'usage_limits/claim__lostFoundAutoMatch__victimPost'), { op: 'x' }));
+  await assertFails(deleteDoc(doc(db('alice'), 'usage_limits/claim__lostFoundAutoMatch__lostA')));
+});
 
 // ── A2: walk/sitting requests can only be created by their real owner ───────
 

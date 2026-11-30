@@ -10,10 +10,16 @@
 //                        downloaded and sent to Gemini
 //
 //  Server-only data (no client access — there are no rules for these paths):
-//    system/security            { appCheckMode: 'off' | 'monitor' | 'enforce' }
+//    system/security            operator switches, changed only from the
+//                               Firebase console / Admin SDK, cached 60s:
+//                                 appCheckMode: 'off' | 'monitor' | 'enforce'
+//                                 aiEnabled:    false = AI kill switch
+//                                 aiDailyUnits: global Gemini budget per day
+//                                               (0..MAX_GLOBAL_UNITS_PER_DAY)
 //    usage_limits/{uid}__{day}  per-user counters, one doc per UTC day
 //    usage_limits/_global__{day} global Gemini units for that UTC day
-//  Both usage docs carry `expireAt` so a Firestore TTL policy can delete them.
+//    usage_limits/claim__{key}  one-time claims (e.g. one auto-match per post)
+//  All usage docs carry `expireAt` so a Firestore TTL policy can delete them.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const functions = require('firebase-functions');
@@ -36,15 +42,27 @@ const LIMITS = {
   seedMockAdmins:            { perDay: 20,  perMinute: 5,  units: 0 },
 };
 
-/** Hard daily ceiling on Gemini units across ALL users — the cost circuit breaker. */
-const GLOBAL_GEMINI_UNITS_PER_DAY = 2000;
+/**
+ * Daily ceiling on Gemini units across ALL users — the cost circuit breaker.
+ * The default applies when system/security.aiDailyUnits isn't set; operators
+ * can lower it (down to 0) or raise it, but never above the hard maximum,
+ * without a redeploy.
+ */
+const DEFAULT_GLOBAL_UNITS_PER_DAY = 500;
+const MAX_GLOBAL_UNITS_PER_DAY = 2000;
 
 /** Secret Manager secret holding the Gemini API key (never a plain env var). */
 const GEMINI_SECRET = 'GEMINI_API_KEY';
 
 const APP_CHECK_MODES = ['off', 'monitor', 'enforce'];
-const DEFAULT_APP_CHECK_MODE = 'monitor';
-const MODE_CACHE_MS = 60_000;
+const DEFAULT_CONFIG = Object.freeze({
+  appCheckMode: 'monitor',
+  aiEnabled: true,
+  aiDailyUnits: DEFAULT_GLOBAL_UNITS_PER_DAY,
+});
+const CONFIG_CACHE_MS = 60_000;
+/** One-time claims outlive any trigger redelivery window. */
+const CLAIM_TTL_MS = 7 * 86_400_000;
 
 function exhausted(reason, op) {
   return new functions.https.HttpsError(
@@ -62,12 +80,24 @@ function exhausted(reason, op) {
  * Gemini budget. The check and the increment happen in one transaction, so
  * concurrent calls can never over-spend a limit. Usage is charged before the
  * expensive work runs and is not refunded on failure, so forcing errors can't
- * be used to get free calls.
+ * be used to get free calls. AI operations are refused outright
+ * (`failed-precondition`, reason 'ai_disabled') while the AI kill switch is on.
+ *
+ * With [idempotencyKey], the first call for that key is charged and returns
+ * `{ duplicate: false }`; every later call — a redelivered trigger event, or
+ * one racing the first — is not charged and returns `{ duplicate: true }`,
+ * so the caller can skip the work.
  */
-async function consumeQuota(uid, op, now = Date.now()) {
+async function consumeQuota(uid, op, now = Date.now(), { idempotencyKey } = {}) {
   const limit = LIMITS[op];
   if (!limit) throw new Error(`No limit configured for ${op}`);
   if (!uid) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
+
+  const config = limit.units > 0 ? await securityConfig() : DEFAULT_CONFIG;
+  if (limit.units > 0 && !config.aiEnabled) {
+    throw new functions.https.HttpsError(
+      'failed-precondition', 'The AI service is temporarily disabled.', { reason: 'ai_disabled' });
+  }
 
   const db = admin.firestore();
   const day = new Date(now).toISOString().slice(0, 10);
@@ -75,11 +105,23 @@ async function consumeQuota(uid, op, now = Date.now()) {
   const expireAt = admin.firestore.Timestamp.fromMillis(now + 2 * 86_400_000);
   const userRef = db.collection('usage_limits').doc(`${uid}__${day}`);
   const globalRef = db.collection('usage_limits').doc(`_global__${day}`);
+  const claimRef = idempotencyKey ? db.collection('usage_limits').doc(`claim__${idempotencyKey}`) : null;
 
+  let duplicate = false;
   await db.runTransaction(async (tx) => {
-    const [userSnap, globalSnap] = limit.units > 0
-      ? await tx.getAll(userRef, globalRef)
-      : await tx.getAll(userRef);
+    duplicate = false;
+    const refs = [userRef];
+    if (limit.units > 0) refs.push(globalRef);
+    if (claimRef) refs.push(claimRef);
+    const snaps = await tx.getAll(...refs);
+    const userSnap = snaps[0];
+    const globalSnap = limit.units > 0 ? snaps[1] : null;
+    const claimSnap = claimRef ? snaps[snaps.length - 1] : null;
+
+    if (claimSnap && claimSnap.exists) {
+      duplicate = true;
+      return;
+    }
 
     const state = userSnap.data()?.ops?.[op] || {};
     const usedToday = state.count || 0;
@@ -89,7 +131,7 @@ async function consumeQuota(uid, op, now = Date.now()) {
 
     if (limit.units > 0) {
       const globalUsed = globalSnap.data()?.units || 0;
-      if (globalUsed + limit.units > GLOBAL_GEMINI_UNITS_PER_DAY) throw exhausted('global', op);
+      if (globalUsed + limit.units > config.aiDailyUnits) throw exhausted('global', op);
       tx.set(globalRef, { day, units: globalUsed + limit.units, expireAt }, { merge: true });
     }
     tx.set(userRef, {
@@ -97,27 +139,41 @@ async function consumeQuota(uid, op, now = Date.now()) {
       expireAt,
       ops: { [op]: { count: usedToday + 1, minute, minuteCount: usedThisMinute + 1 } },
     }, { merge: true });
+    if (claimRef) {
+      tx.set(claimRef, { op, uid, expireAt: admin.firestore.Timestamp.fromMillis(now + CLAIM_TTL_MS) });
+    }
   });
+  return { duplicate };
 }
 
-let cachedMode = null;
+let cachedConfig = null;
 let cachedAt = 0;
 
-/** Current App Check mode from system/security, cached for a minute. */
-async function appCheckMode() {
-  if (cachedMode && Date.now() - cachedAt < MODE_CACHE_MS) return cachedMode;
+/**
+ * Operator switches from system/security, validated and cached for a minute.
+ * If the doc can't be read, the last known config is kept (so an outage never
+ * relaxes 'enforce' or re-enables a disabled AI); defaults apply only before
+ * the first successful read.
+ */
+async function securityConfig() {
+  if (cachedConfig && Date.now() - cachedAt < CONFIG_CACHE_MS) return cachedConfig;
   try {
     const snap = await admin.firestore().collection('system').doc('security').get();
-    const mode = snap.data()?.appCheckMode;
-    cachedMode = APP_CHECK_MODES.includes(mode) ? mode : DEFAULT_APP_CHECK_MODE;
+    const d = snap.data() || {};
+    const units = Number.isInteger(d.aiDailyUnits) && d.aiDailyUnits >= 0
+      ? Math.min(d.aiDailyUnits, MAX_GLOBAL_UNITS_PER_DAY)
+      : DEFAULT_CONFIG.aiDailyUnits;
+    cachedConfig = {
+      appCheckMode: APP_CHECK_MODES.includes(d.appCheckMode) ? d.appCheckMode : DEFAULT_CONFIG.appCheckMode,
+      aiEnabled: d.aiEnabled !== false,
+      aiDailyUnits: units,
+    };
   } catch (err) {
-    // Keep the last known mode (so an outage never relaxes 'enforce');
-    // fall back to monitoring if there isn't one yet.
-    console.error('[AppCheck] could not read mode:', err.message);
-    cachedMode = cachedMode || DEFAULT_APP_CHECK_MODE;
+    console.error('[Security] could not read system/security:', err.message);
+    cachedConfig = cachedConfig || DEFAULT_CONFIG;
   }
   cachedAt = Date.now();
-  return cachedMode;
+  return cachedConfig;
 }
 
 /**
@@ -128,7 +184,7 @@ async function appCheckMode() {
  */
 async function checkAppCheck(context, fn) {
   if (context.app) return;
-  const mode = await appCheckMode();
+  const mode = (await securityConfig()).appCheckMode;
   if (mode === 'off') return;
   console.warn(JSON.stringify({ event: 'app_check_missing', fn, mode }));
   if (mode === 'enforce') {
@@ -188,7 +244,8 @@ function isValidDocId(id) {
 
 module.exports = {
   LIMITS,
-  GLOBAL_GEMINI_UNITS_PER_DAY,
+  DEFAULT_GLOBAL_UNITS_PER_DAY,
+  MAX_GLOBAL_UNITS_PER_DAY,
   GEMINI_SECRET,
   consumeQuota,
   checkAppCheck,
@@ -196,6 +253,6 @@ module.exports = {
   geminiHeaders,
   isAllowedImageUrl,
   isValidDocId,
-  // Tests only: forget the cached App Check mode.
-  _resetAppCheckModeCache: () => { cachedMode = null; cachedAt = 0; },
+  // Tests only: forget the cached system/security config.
+  _resetConfigCache: () => { cachedConfig = null; cachedAt = 0; },
 };

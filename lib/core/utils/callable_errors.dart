@@ -18,13 +18,17 @@ String callableErrorMessage(
       return switch (reason) {
         'global' => 'שירות ה-AI עמוס היום. נסה/י שוב מחר.',
         'user_burst' => 'יותר מדי ניסיונות ברצף. המתן/י דקה ונסה/י שוב.',
-        _ => 'הגעת למגבלת השימוש היומית לפעולה זו. נסה/י שוב מחר.',
+        'user_daily' => 'הגעת למגבלת השימוש היומית לפעולה זו. נסה/י שוב מחר.',
+        // No reason: Firebase itself refused (all instances busy) — transient.
+        _ => 'השירות עמוס כרגע. נסה/י שוב בעוד רגע.',
       };
     case 'failed-precondition':
       return switch (reason) {
         'app_check' =>
           'לא ניתן לאמת את האפליקציה. עדכן/י לגרסה האחרונה ונסה/י שוב.',
-        'ai_not_configured' => 'שירות ה-AI אינו זמין כרגע. נסה/י שוב מאוחר יותר.',
+        'ai_not_configured' ||
+        'ai_disabled' =>
+          'שירות ה-AI אינו זמין כרגע. נסה/י שוב מאוחר יותר.',
         _ => fallback,
       };
     case 'permission-denied':

@@ -33,6 +33,22 @@ const MAX_RETRIES = 3;
 /** Free-tier text embedding model used for semantic candidate ranking. */
 const EMBEDDING_MODEL = 'gemini-embedding-001';
 
+/**
+ * Vision/text model for matching and report triage. Google routes
+ * gemini-2.5-flash to gemini-3.5-flash-lite from 2026-12-01; switching the id
+ * explicitly is a separate, tested change (see the Phase B review).
+ */
+const GEMINI_MODEL = 'gemini-2.5-flash';
+const GEMINI_GENERATE_URL =
+  `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+
+/**
+ * Output caps (thinking tokens count toward them) so no single response can
+ * run up an unbounded bill. Far above what the JSON answers need.
+ */
+const MATCH_MAX_OUTPUT_TOKENS = 4096;
+const TRIAGE_MAX_OUTPUT_TOKENS = 1024;
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Booking notifications (server-side, Blaze)
 //
@@ -780,19 +796,33 @@ exports.onLostFoundCreate = functions
     }
 
     // Each reporter gets a few automatic matching runs per day; beyond that
-    // the post is saved normally but not sent to Gemini ('limited').
+    // the post is saved normally but not sent to Gemini ('limited'). The
+    // claim is per post, so a redelivered event (triggers are at-least-once)
+    // is neither charged nor run a second time. The key is checked first so
+    // a missing secret never costs the reporter a run.
+    let key;
     try {
-      await protections.consumeQuota(post.reporterUid, 'lostFoundAutoMatch');
+      key = protections.geminiKey();
+      const { duplicate } = await protections.consumeQuota(
+        post.reporterUid, 'lostFoundAutoMatch', Date.now(), { idempotencyKey: `lostFoundAutoMatch__${docId}` });
+      if (duplicate) return null;
     } catch (err) {
-      if (err.code !== 'resource-exhausted') throw err;
-      await _setMatchingStatus(docId, 'limited');
-      return null;
+      if (err.code === 'resource-exhausted') {
+        await _setMatchingStatus(docId, 'limited');
+        return null;
+      }
+      if (err.code === 'failed-precondition') {
+        // AI not configured or switched off — leave it for the owner to retry later.
+        await _setMatchingStatus(docId, 'pending');
+        return null;
+      }
+      throw err;
     }
 
     await _setMatchingStatus(docId, 'searching');
 
     try {
-      await _runMatchingPipeline(docId, post, protections.geminiKey());
+      await _runMatchingPipeline(docId, post, key);
       await _setMatchingStatus(docId, 'done');
     } catch (err) {
       console.error('[LostFound] onLostFoundCreate failed for', docId, err.message);
@@ -839,7 +869,7 @@ exports.rerunLostFoundMatching = functions
       await _runMatchingPipeline(postId, post, key);
       await _setMatchingStatus(postId, 'done');
     } catch (err) {
-      console.error('[LostFound] rerun failed for', postId, err);
+      console.error('[LostFound] rerun failed for', postId, err.message);
       await _setMatchingStatus(postId, 'pending');
       throw new functions.https.HttpsError('internal', 'Matching failed, please try again.');
     }
@@ -1015,7 +1045,7 @@ async function _getOrComputeEmbedding(db, docId, docData, geminiKey) {
   if (embedding) {
     await db.collection('lost_found_posts').doc(docId)
       .update({ matchEmbedding: embedding })
-      .catch(err => console.warn('[LostFound] failed to cache embedding for', docId, err));
+      .catch(err => console.warn('[LostFound] failed to cache embedding for', docId, err.message));
   }
   return embedding;
 }
@@ -1053,7 +1083,7 @@ async function _getEmbedding(text, geminiKey) {
     const decoded = await res.json();
     return decoded?.embedding?.values ?? null;
   } catch (err) {
-    console.error('[Embedding] request failed:', err);
+    console.error('[Embedding] request failed:', err.message);
     return null;
   }
 }
@@ -1103,25 +1133,25 @@ async function _compareAll(postId, post, candidates, geminiKey) {
  * Returns null on total failure (candidate is silently skipped — caller decides).
  */
 async function _callGemini(imageUrl1, imageUrl2, geminiKey, daysElapsed) {
-  const endpoint =
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+  const endpoint = GEMINI_GENERATE_URL;
 
-  const [bytes1, bytes2] = await Promise.all([
+  const [image1, image2] = await Promise.all([
     _downloadImageBase64(imageUrl1),
     _downloadImageBase64(imageUrl2),
   ]);
-  if (!bytes1 || !bytes2) return null;
+  if (!image1 || !image2) return null;
 
   const body = JSON.stringify({
     contents: [{
       parts: [
         { text: _buildPrompt(daysElapsed) },
-        { inline_data: { mime_type: _mimeFromUrl(imageUrl1), data: bytes1 } },
-        { inline_data: { mime_type: _mimeFromUrl(imageUrl2), data: bytes2 } },
+        { inline_data: { mime_type: image1.mimeType, data: image1.data } },
+        { inline_data: { mime_type: image2.mimeType, data: image2.data } },
       ],
     }],
     generationConfig: {
       temperature: 0.1,
+      maxOutputTokens: MATCH_MAX_OUTPUT_TOKENS,
       responseMimeType: 'application/json',
       responseSchema: {
         type: 'OBJECT',
@@ -1180,7 +1210,7 @@ async function _callGemini(imageUrl1, imageUrl2, geminiKey, daysElapsed) {
       };
     } catch (err) {
       if (attempt === MAX_RETRIES) {
-        console.error('[Gemini] All retries exhausted:', err);
+        console.error('[Gemini] All retries exhausted:', err.message);
         return null;
       }
       await _sleep(Math.pow(2, attempt) * 1000);
@@ -1303,11 +1333,16 @@ function _daysBetween(ts1, ts2) {
 /** Same 10 MB cap storage.rules puts on uploads. */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
+/** Image types Gemini accepts; anything else is not sent. */
+const GEMINI_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
+
 /**
- * Downloads one of our own Lost & Found Storage images as base64, or null.
- * Candidates' imageUrl fields are client-written too, so the allowlist is
- * checked here for every download, not only at the callables. Redirects are
- * refused so an allowed URL can't bounce the request elsewhere.
+ * Downloads one of our own Lost & Found Storage images as
+ * `{ data: base64, mimeType }`, or null. Candidates' imageUrl fields are
+ * client-written too, so the allowlist is checked here for every download,
+ * not only at the callables. Redirects are refused so an allowed URL can't
+ * bounce the request elsewhere; the response must be a supported image type
+ * and at most 10 MB, and the type sent to Gemini is the one Storage reports.
  */
 async function _downloadImageBase64(url) {
   if (!protections.isAllowedImageUrl(url)) {
@@ -1320,23 +1355,19 @@ async function _downloadImageBase64(url) {
       console.warn('[LostFound] Image download failed', res.status);
       return null;
     }
+    const mimeType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!GEMINI_IMAGE_TYPES.includes(mimeType)) {
+      console.warn('[LostFound] Refused non-image content type', mimeType);
+      return null;
+    }
     if (Number(res.headers.get('content-length') || 0) > MAX_IMAGE_BYTES) return null;
     const buffer = await res.arrayBuffer();
     if (buffer.byteLength > MAX_IMAGE_BYTES) return null;
-    return Buffer.from(buffer).toString('base64');
+    return { data: Buffer.from(buffer).toString('base64'), mimeType };
   } catch (err) {
     console.warn('[LostFound] Image download error:', err.message);
     return null;
   }
-}
-
-/** Infers MIME type from a URL. Falls back to image/jpeg (covers Firebase Storage URLs). */
-function _mimeFromUrl(url) {
-  const path = url.split('?')[0].toLowerCase();
-  if (path.endsWith('.png'))  return 'image/png';
-  if (path.endsWith('.webp')) return 'image/webp';
-  if (path.endsWith('.gif'))  return 'image/gif';
-  return 'image/jpeg';
 }
 
 function _sleep(ms) {
@@ -1410,11 +1441,10 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
 החזר אך ורק JSON, ללא markdown וללא טקסט נוסף:
 {"severity": 3, "category": "ספאם", "action": "dismiss", "rationale": "משפט קצר בעברית"}`;
 
-  const endpoint =
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+  const endpoint = GEMINI_GENERATE_URL;
   const body = JSON.stringify({
     contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: { temperature: 0.2 },
+    generationConfig: { temperature: 0.2, maxOutputTokens: TRIAGE_MAX_OUTPUT_TOKENS },
   });
 
   let res;
@@ -1451,7 +1481,8 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
   try {
     parsed = JSON.parse(text);
   } catch (err) {
-    console.error('[Triage] Unparseable triage JSON:', text);
+    // The text can quote reported user content — log its size, not the text.
+    console.error('[Triage] Unparseable triage JSON, length', text.length);
     throw new functions.https.HttpsError('internal', 'Unparseable triage response.');
   }
 

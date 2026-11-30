@@ -41,7 +41,7 @@ const img = (path) =>
 let calls = [];
 let geminiStatus = 200;
 global.fetch = async (url, opts = {}) => {
-  calls.push({ url: String(url), headers: opts.headers || {} });
+  calls.push({ url: String(url), headers: opts.headers || {}, body: opts.body });
   const u = String(url);
   if (u.includes(':embedContent')) {
     return new Response(JSON.stringify({ embedding: { values: [0.1, 0.2, 0.3] } }), { status: 200 });
@@ -53,7 +53,8 @@ global.fetch = async (url, opts = {}) => {
     return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { status: 200 });
   }
   if (u.startsWith('https://firebasestorage.googleapis.com/')) {
-    return new Response(new Uint8Array([0xff, 0xd8, 0xff]), { status: 200, headers: { 'content-length': '3' } });
+    if (u.includes('not-an-image')) return new Response('<html>', { status: 200, headers: { 'content-type': 'text/html' } });
+    return new Response(new Uint8Array([0xff, 0xd8, 0xff]), { status: 200, headers: { 'content-length': '3', 'content-type': 'image/png' } });
   }
   throw new Error(`unexpected fetch to ${u}`);
 };
@@ -67,7 +68,7 @@ async function usage(uid, op) {
 }
 async function setMode(mode) {
   await admin.firestore().collection('system').doc('security').set({ appCheckMode: mode });
-  protections._resetAppCheckModeCache();
+  protections._resetConfigCache();
 }
 
 async function main() {
@@ -141,7 +142,7 @@ async function main() {
   process.env.GEMINI_API_KEY = 'test-secret-key';
 
   // ── App Check modes ────────────────────────────────────────────────────────
-  protections._resetAppCheckModeCache();
+  protections._resetConfigCache();
   const r1 = await compare({ postId1: 'lostA', postId2: 'foundC' }, ctx('alice', false));
   report('App Check default (no config) is monitor: call without a token still works', r1.confidence === 72);
   await setMode('enforce');
@@ -188,24 +189,24 @@ async function main() {
   // ── Global daily budget (circuit breaker) ──────────────────────────────────
   const T2 = Date.UTC(2030, 2, 1, 8, 0, 0);
   const day2 = new Date(T2).toISOString().slice(0, 10);
-  await db.collection('usage_limits').doc(`_global__${day2}`).set({ units: protections.GLOBAL_GEMINI_UNITS_PER_DAY - 1 });
+  await db.collection('usage_limits').doc(`_global__${day2}`).set({ units: protections.DEFAULT_GLOBAL_UNITS_PER_DAY - 1 });
   await protections.consumeQuota('g1', 'compareLostFoundPair', T2);
   await expectError('global budget: the next AI call from ANY user is refused once spent',
     () => protections.consumeQuota('g2', 'compareLostFoundPair', T2), 'resource-exhausted', 'global');
   await protections.consumeQuota('g2', 'checkProviderAvailability', T2);
   report('global budget only gates AI operations (non-AI calls unaffected)', true);
   const T3 = T2 + 3 * 60_000;
-  await db.collection('usage_limits').doc(`_global__${day2}`).set({ units: protections.GLOBAL_GEMINI_UNITS_PER_DAY - 5 });
+  await db.collection('usage_limits').doc(`_global__${day2}`).set({ units: protections.DEFAULT_GLOBAL_UNITS_PER_DAY - 5 });
   await expectError('global budget: a 10-unit matching run is refused when only 5 units remain',
     () => protections.consumeQuota('g3', 'rerunLostFoundMatching', T3), 'resource-exhausted', 'global');
   const raceDay = Date.UTC(2030, 3, 1, 8, 0, 0);
   const raceKey = new Date(raceDay).toISOString().slice(0, 10);
-  await db.collection('usage_limits').doc(`_global__${raceKey}`).set({ units: protections.GLOBAL_GEMINI_UNITS_PER_DAY - 3 });
+  await db.collection('usage_limits').doc(`_global__${raceKey}`).set({ units: protections.DEFAULT_GLOBAL_UNITS_PER_DAY - 3 });
   const gRes = await Promise.allSettled(
     ['u1', 'u2', 'u3', 'u4', 'u5', 'u6'].map((u) => protections.consumeQuota(u, 'compareLostFoundPair', raceDay)));
   const gUnits = (await db.collection('usage_limits').doc(`_global__${raceKey}`).get()).data().units;
   report('6 users racing for the last 3 global units: exactly 3 granted, budget never exceeded',
-    gRes.filter((r) => r.status === 'fulfilled').length === 3 && gUnits === protections.GLOBAL_GEMINI_UNITS_PER_DAY,
+    gRes.filter((r) => r.status === 'fulfilled').length === 3 && gUnits === protections.DEFAULT_GLOBAL_UNITS_PER_DAY,
     `granted ${gRes.filter((r) => r.status === 'fulfilled').length}, units ${gUnits}`);
 
   // ── Charged before the call, not refunded on failure ──────────────────────
@@ -271,6 +272,92 @@ async function main() {
   report('matching pipeline never downloads a candidate\'s non-Storage image', !calls.some((c) => c.url.includes('10.0.0.1')));
   const f1 = (await db.collection('lost_found_posts').doc('f1').get()).data();
   report('…while still matching the legitimate candidate', (f1.matches || []).some((m) => m.postId === 'catGood'));
+
+  // ── Pre-deploy review fixes ────────────────────────────────────────────────
+
+  // R1: duplicate trigger delivery (at-least-once) — charged and run once.
+  calls = [];
+  const dupData = post('hana', 'lost', img('lost_found/hana/d1'), { species: 'rabbit' });
+  await db.collection('lost_found_posts').doc('rabbitFound').set(
+    post('ivan', 'found', img('lost_found/ivan/r1'), { species: 'rabbit' }));
+  await db.collection('lost_found_posts').doc('d1').set(dupData);
+  const dupSnap = test.firestore.makeDocumentSnapshot(dupData, 'lost_found_posts/d1');
+  await Promise.all([1, 2, 3].map(() => autoMatch(dupSnap, { params: { docId: 'd1' } })));
+  await autoMatch(dupSnap, { params: { docId: 'd1' } });
+  const genCalls = calls.filter((c) => c.url.includes(':generateContent')).length;
+  report('duplicate trigger deliveries (3 concurrent + 1 late) are charged once',
+    await usage('hana', 'lostFoundAutoMatch') === 1, `charged ${await usage('hana', 'lostFoundAutoMatch')}`);
+  report('…and the Gemini pipeline runs once', genCalls === 1, `generateContent calls: ${genCalls}`);
+
+  // R2: requests carry an output-token cap.
+  const bodies = calls.filter((c) => c.url.includes(':generateContent')).map((c) => JSON.parse(c.body));
+  report('matching requests cap output tokens',
+    bodies.length > 0 && bodies.every((b) => b.generationConfig.maxOutputTokens === 4096));
+  calls = [];
+  await triage({ type: 'post', reason: 'spam' }, ctx('adminB'));
+  report('triage requests cap output tokens',
+    JSON.parse(calls.find((c) => c.url.includes(':generateContent')).body).generationConfig.maxOutputTokens === 1024);
+
+  // R3: content type is verified and the real MIME type is sent.
+  report('the image MIME type sent to Gemini is the one Storage reports',
+    bodies.every((b) => b.contents[0].parts.slice(1).every((p) => p.inline_data.mime_type === 'image/png')));
+  await db.collection('lost_found_posts').doc('htmlPost').set(post('jack', 'found', img('lost_found/jack/not-an-image')));
+  calls = [];
+  await expectError('a Storage object that is not an image is never sent to Gemini',
+    () => compare({ postId1: 'lostA', postId2: 'htmlPost' }, ctx('alice')), 'internal');
+  report('…(no generateContent call was made)', !calls.some((c) => c.url.includes(':generateContent')));
+
+  // R4: operator switches (system/security), no redeploy.
+  await db.collection('system').doc('security').set({ appCheckMode: 'monitor', aiEnabled: false });
+  protections._resetConfigCache();
+  const killBefore = await usage('carol', 'compareLostFoundPair');
+  calls = [];
+  await expectError('AI kill switch: AI calls are refused',
+    () => compare({ postId1: 'lostA', postId2: 'foundC' }, ctx('carol')), 'failed-precondition', 'ai_disabled');
+  report('…without charging quota or calling Gemini',
+    await usage('carol', 'compareLostFoundPair') === killBefore && calls.length === 0);
+  const offData = post('kim', 'lost', img('lost_found/kim/k1'), { species: 'parrot' });
+  await db.collection('lost_found_posts').doc('k1').set(offData);
+  await autoMatch(test.firestore.makeDocumentSnapshot(offData, 'lost_found_posts/k1'), { params: { docId: 'k1' } });
+  report('AI kill switch: auto-matching leaves the post pending, uses no quota',
+    (await db.collection('lost_found_posts').doc('k1').get()).data().matchingStatus === 'pending' &&
+    await usage('kim', 'lostFoundAutoMatch') === 0);
+  await availability({ providerUid: 'prov9' }, ctx('booker9'));
+  report('AI kill switch: non-AI callables keep working', true);
+
+  const T4 = Date.UTC(2030, 4, 1, 8, 0, 0);
+  await db.collection('system').doc('security').set({ appCheckMode: 'monitor', aiDailyUnits: 2 });
+  protections._resetConfigCache();
+  await protections.consumeQuota('cap1', 'compareLostFoundPair', T4);
+  await protections.consumeQuota('cap2', 'compareLostFoundPair', T4);
+  await expectError('operator can lower the global budget without a redeploy',
+    () => protections.consumeQuota('cap3', 'compareLostFoundPair', T4), 'resource-exhausted', 'global');
+  const T5 = Date.UTC(2030, 5, 1, 8, 0, 0);
+  const day5 = new Date(T5).toISOString().slice(0, 10);
+  await db.collection('system').doc('security').set({ appCheckMode: 'monitor', aiDailyUnits: 999999 });
+  protections._resetConfigCache();
+  await db.collection('usage_limits').doc(`_global__${day5}`).set({ units: protections.MAX_GLOBAL_UNITS_PER_DAY });
+  await expectError('the configured budget can never exceed the hard maximum in code',
+    () => protections.consumeQuota('cap4', 'compareLostFoundPair', T5), 'resource-exhausted', 'global');
+  await db.collection('system').doc('security').set({ appCheckMode: 'monitor', aiDailyUnits: 'lots' });
+  protections._resetConfigCache();
+  const T6 = Date.UTC(2030, 6, 1, 8, 0, 0);
+  const day6 = new Date(T6).toISOString().slice(0, 10);
+  await db.collection('usage_limits').doc(`_global__${day6}`).set({ units: protections.DEFAULT_GLOBAL_UNITS_PER_DAY });
+  await expectError('an invalid configured budget falls back to the safe default',
+    () => protections.consumeQuota('cap5', 'compareLostFoundPair', T6), 'resource-exhausted', 'global');
+  await db.collection('system').doc('security').delete();
+  protections._resetConfigCache();
+
+  // R5: missing key never costs the reporter an auto-match run.
+  delete process.env.GEMINI_API_KEY;
+  const nkData = post('leo', 'lost', img('lost_found/leo/n1'), { species: 'turtle' });
+  await db.collection('lost_found_posts').doc('n1').set(nkData);
+  await autoMatch(test.firestore.makeDocumentSnapshot(nkData, 'lost_found_posts/n1'), { params: { docId: 'n1' } });
+  report('missing key: auto-match uses no quota and leaves the post pending',
+    await usage('leo', 'lostFoundAutoMatch') === 0 &&
+    (await db.collection('lost_found_posts').doc('n1').get()).data().matchingStatus === 'pending');
+  process.env.GEMINI_API_KEY = 'test-secret-key';
 
   console.log(`\n${pass} passed, ${fail} failed`);
   if (failures.length) console.log('Failed:', failures.join(', '));
