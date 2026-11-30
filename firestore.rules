@@ -20,7 +20,16 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow read: if request.auth != null;
+      // SEC-1 PARTIAL CONTAINMENT — not a fix. User docs still mix public
+      // profile fields with private ones (email, phone, fcmTokens), and any
+      // signed-in user can still `get` any single doc by uid. What this stops
+      // is listing/querying the whole collection, i.e. dumping every user in
+      // one request; the app only ever reads user docs by id, and only admin
+      // screens (user directory, dashboard count, demo seeding) list them.
+      // The permanent fix — moving private fields to an owner/admin-only
+      // location — is mandatory in Phase C.
+      allow get: if request.auth != null;
+      allow list: if isAdmin();
       // role is restricted to non-privileged values on every create path —
       // including the isMock seeding path — so a user can't self-assign admin
       // at signup, and admin can only ever be granted via the setUserRole

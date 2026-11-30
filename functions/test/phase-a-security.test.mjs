@@ -7,8 +7,8 @@
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
 import { readFileSync } from 'fs';
 import {
-  setDoc, doc, addDoc, updateDoc, deleteDoc, getDoc, collection, writeBatch,
-  arrayUnion, arrayRemove, serverTimestamp,
+  setDoc, doc, addDoc, updateDoc, deleteDoc, getDoc, getDocs, collection, writeBatch,
+  arrayUnion, arrayRemove, serverTimestamp, query, where, orderBy, limit, getCountFromServer,
 } from 'firebase/firestore';
 import { ref, uploadBytes, getBytes, deleteObject } from 'firebase/storage';
 
@@ -44,6 +44,39 @@ await testEnv.withSecurityRulesDisabled(async (context) => {
   await setDoc(doc(d, 'users/admin1'), { role: 'admin', name: 'Admin' });
   await setDoc(doc(d, 'users/alice'), { role: 'petOwner', name: 'Alice', isActive: true });
   await setDoc(doc(d, 'users/bob'), { role: 'petOwner', name: 'Bob', isActive: false });
+});
+
+// ── SEC-1 partial containment: get one profile yes, list the collection no ──
+
+await check('[SEC-1] signed-in user can read a single profile by uid', async () => {
+  await assertSucceeds(getDoc(doc(db('bob'), 'users/alice')));
+});
+await check('[SEC-1] user can read their own profile', async () => {
+  await assertSucceeds(getDoc(doc(db('alice'), 'users/alice')));
+});
+await check('[SEC-1] signed-out visitor cannot read a profile', async () => {
+  await assertFails(getDoc(doc(testEnv.unauthenticatedContext().firestore(), 'users/alice')));
+});
+await check('[SEC-1] non-admin cannot list the users collection', async () => {
+  await assertFails(getDocs(collection(db('mallory'), 'users')));
+});
+await check('[SEC-1] non-admin cannot query users by field', async () => {
+  await assertFails(getDocs(query(collection(db('mallory'), 'users'), where('role', '==', 'serviceProvider'))));
+});
+await check('[SEC-1] non-admin cannot page through users', async () => {
+  await assertFails(getDocs(query(collection(db('mallory'), 'users'), orderBy('name'), limit(1))));
+});
+await check('[SEC-1] non-admin cannot count users', async () => {
+  await assertFails(getCountFromServer(collection(db('mallory'), 'users')));
+});
+await check('[SEC-1] admin user directory (list ordered by name) still works', async () => {
+  await assertSucceeds(getDocs(query(collection(db('admin1'), 'users'), orderBy('name'))));
+});
+await check('[SEC-1] admin dashboard user count still works', async () => {
+  await assertSucceeds(getCountFromServer(collection(db('admin1'), 'users')));
+});
+await check('[SEC-1] users\' pets are unaffected (own pets list)', async () => {
+  await assertSucceeds(getDocs(query(collection(db('alice'), 'users/alice/pets'), orderBy('createdAt'))));
 });
 
 // ── A2: walk/sitting requests can only be created by their real owner ───────
