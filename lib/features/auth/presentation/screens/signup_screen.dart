@@ -48,6 +48,12 @@ class _SignupScreenState extends State<SignupScreen>
   XFile?        _selfie;
   Uint8List?    _selfieBytes;
 
+  // Set when the provider's account was created but uploading the photos or
+  // filing the verification request failed. The user stays signed in on this
+  // screen so the submit button can retry just the verification step —
+  // re-running account creation would fail with email-already-in-use.
+  String?       _pendingVerificationUid;
+
   final _auth              = FirebaseAuth.instance;
   final _usersRef          = FirebaseFirestore.instance.collection('users');
   final _verificationsRef  = FirebaseFirestore.instance.collection('verification_requests');
@@ -70,6 +76,8 @@ class _SignupScreenState extends State<SignupScreen>
 
   @override
   void dispose() {
+    // Leaving mid-retry: don't strand an unverified provider signed in.
+    if (_pendingVerificationUid != null) _auth.signOut();
     _animCtrl.dispose();
     _nameCtrl.dispose();
     _emailCtrl.dispose();
@@ -231,7 +239,69 @@ class _SignupScreenState extends State<SignupScreen>
     );
   }
 
+  /// Uploads both verification photos and files the pending request.
+  /// Returns false (instead of throwing) so the caller can offer a retry.
+  Future<bool> _submitVerification(String uid) async {
+    try {
+      final idPhotoUrl = await _idPhotoService.uploadIdPhoto(uid, _idPhoto!);
+      final selfieUrl  = await _idPhotoService.uploadSelfiePhoto(uid, _selfie!);
+      await _verificationsRef.add({
+        'userId':      uid,
+        'userName':    _nameCtrl.text.trim(),
+        'status':      'pending',
+        // Typed fields let the admin review label each photo; `documents`
+        // is kept for back-compat with the older untyped reader.
+        'idPhotoUrl':  idPhotoUrl,
+        'selfieUrl':   selfieUrl,
+        'documents':   [idPhotoUrl, selfieUrl],
+        'requestedAt': FieldValue.serverTimestamp(),
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Account created and (if a provider) verification filed — sign out so the
+  /// router reads the role fresh on next login.
+  Future<void> _finishSignup() async {
+    _pendingVerificationUid = null;
+    await _auth.signOut();
+    if (!mounted) return;
+    _snack('החשבון נוצר בהצלחה! אנא התחבר/י כדי להמשיך 🎉');
+    context.go('/login');
+  }
+
+  void _onVerificationFailed(String uid) {
+    if (!mounted) return;
+    setState(() => _pendingVerificationUid = uid);
+    _snack(
+      'החשבון נוצר, אך שליחת מסמכי האימות נכשלה. בדוק/י את החיבור ולחץ/י "שליחת אימות מחדש".',
+      isError: true,
+    );
+  }
+
+  Future<void> _retryVerification() async {
+    final uid = _pendingVerificationUid!;
+    if (_idPhoto == null || _selfie == null) {
+      _snack('יש לצרף תעודה מזהה ותמונת פנים חיה', isError: true);
+      return;
+    }
+    setState(() => _isLoading = true);
+    try {
+      if (await _submitVerification(uid)) {
+        await _finishSignup();
+      } else {
+        _onVerificationFailed(uid);
+      }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
   Future<void> _handleSignup() async {
+    if (_pendingVerificationUid != null) return _retryVerification();
+
     _validateName(_nameCtrl.text);
     _validateEmail(_emailCtrl.text);
     _validatePhone(_phoneCtrl.text);
@@ -255,7 +325,6 @@ class _SignupScreenState extends State<SignupScreen>
     if (!_formValid) return;
 
     setState(() => _isLoading = true);
-    bool idPhotoUploadFailed = false;
     try {
       final cred = await _auth.createUserWithEmailAndPassword(
         email:    _emailCtrl.text.trim(),
@@ -278,37 +347,14 @@ class _SignupScreenState extends State<SignupScreen>
           }, SetOptions(merge: true));
         } catch (_) {}
 
-        if (!_isPetOwner && _idPhoto != null && _selfie != null) {
-          try {
-            final idPhotoUrl = await _idPhotoService.uploadIdPhoto(uid, _idPhoto!);
-            final selfieUrl  = await _idPhotoService.uploadSelfiePhoto(uid, _selfie!);
-            await _verificationsRef.add({
-              'userId':      uid,
-              'userName':    _nameCtrl.text.trim(),
-              'status':      'pending',
-              // Typed fields let the admin review label each photo; `documents`
-              // is kept for back-compat with the older untyped reader.
-              'idPhotoUrl':  idPhotoUrl,
-              'selfieUrl':   selfieUrl,
-              'documents':   [idPhotoUrl, selfieUrl],
-              'requestedAt': FieldValue.serverTimestamp(),
-            });
-          } catch (_) {
-            idPhotoUploadFailed = true;
-          }
+        if (!_isPetOwner && !await _submitVerification(uid)) {
+          // Stay signed in on this screen so the button can retry.
+          _onVerificationFailed(uid);
+          return;
         }
       }
 
-      // Sign out so the router reads the role fresh on next login
-      await _auth.signOut();
-      if (!mounted) return;
-      _snack(
-        idPhotoUploadFailed
-            ? 'החשבון נוצר, אך העלאת תעודת הזיהוי נכשלה. אנא פנה/י לתמיכה כדי להשלים את תהליך האימות.'
-            : 'החשבון נוצר בהצלחה! אנא התחבר/י כדי להמשיך 🎉',
-        isError: idPhotoUploadFailed,
-      );
-      context.go('/login');
+      await _finishSignup();
     } on FirebaseAuthException catch (e) {
       if (!mounted) return;
       _snack(_authError(e), isError: true);
@@ -433,14 +479,18 @@ class _SignupScreenState extends State<SignupScreen>
                         // ── Role selector ─────────────────────────────────
                         _GlassRoleSelector(
                           isPetOwner: _isPetOwner,
-                          onChanged: (v) => setState(() {
-                            _isPetOwner = v;
-                            if (v) {
-                              _idPhotoError = null;
-                              _selfieError = null;
-                              _phoneError = null;
-                            }
-                          }),
+                          onChanged: (v) {
+                            // Role is locked once the provider account exists.
+                            if (_pendingVerificationUid != null) return;
+                            setState(() {
+                              _isPetOwner = v;
+                              if (v) {
+                                _idPhotoError = null;
+                                _selfieError = null;
+                                _phoneError = null;
+                              }
+                            });
+                          },
                         ),
 
                         if (!_isPetOwner) ...[
@@ -462,6 +512,32 @@ class _SignupScreenState extends State<SignupScreen>
                             errorText: _selfieError,
                             onTap: _captureLiveSelfie,
                           ),
+                          if (_pendingVerificationUid != null) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.danger.withValues(alpha: 0.18),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: AppColors.danger.withValues(alpha: 0.6),
+                                ),
+                              ),
+                              child: const Row(
+                                children: [
+                                  Icon(Icons.error_outline, color: Colors.white, size: 20),
+                                  SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      'החשבון נוצר, אך מסמכי האימות לא נשלחו. '
+                                      'ניתן לצלם מחדש במידת הצורך וללחוץ על "שליחת אימות מחדש".',
+                                      style: TextStyle(color: Colors.white, fontSize: 13),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ],
 
                         const SizedBox(height: 20),
@@ -549,8 +625,12 @@ class _SignupScreenState extends State<SignupScreen>
 
                         // ── Submit ────────────────────────────────────────
                         _GradientButton(
-                          label: 'יצירת חשבון',
-                          icon: Icons.check_rounded,
+                          label: _pendingVerificationUid != null
+                              ? 'שליחת אימות מחדש'
+                              : 'יצירת חשבון',
+                          icon: _pendingVerificationUid != null
+                              ? Icons.refresh_rounded
+                              : Icons.check_rounded,
                           isLoading: _isLoading,
                           onTap: _isLoading ? null : _handleSignup,
                         ),
