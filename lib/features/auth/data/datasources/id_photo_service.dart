@@ -21,9 +21,34 @@ class IdPhotoService {
     );
   }
 
+  /// Capture a live face photo. Locked to [ImageSource.camera] and the front
+  /// camera on purpose: there is no gallery path, so the selfie must be taken
+  /// in the moment rather than picked from an existing file. Returns the
+  /// captured [XFile] or null if the user backed out of the camera.
+  Future<XFile?> captureLiveSelfie() async {
+    return _picker.pickImage(
+      source: ImageSource.camera,
+      preferredCameraDevice: CameraDevice.front,
+      maxWidth: 1600,
+      maxHeight: 1600,
+      imageQuality: 85,
+    );
+  }
+
   /// Upload the picked ID photo to Firebase Storage and return the download URL.
   Future<String> uploadIdPhoto(String uid, XFile file) async {
-    final ref = _storage.ref().child('id_photos/$uid');
+    return _uploadTo('id_photos/$uid', file);
+  }
+
+  /// Upload the live face photo to Firebase Storage and return the download URL.
+  /// Stored under a separate path from the ID so Storage rules and the admin
+  /// review can treat the two documents distinctly.
+  Future<String> uploadSelfiePhoto(String uid, XFile file) async {
+    return _uploadTo('selfie_photos/$uid', file);
+  }
+
+  Future<String> _uploadTo(String path, XFile file) async {
+    final ref = _storage.ref().child(path);
     final bytes = await file.readAsBytes();
     await ref.putData(
       bytes,

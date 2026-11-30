@@ -29,10 +29,14 @@ service cloud.firestore {
       // Every isMock (demo-seeding) branch in this file additionally requires
       // isAdmin(): the seeding UI is admin-only, so regular users get no
       // "mark it mock" bypass of ownership checks anywhere.
+      // isVerified is granted only by an admin approving a verification request
+      // (or admin seeding) — a user can create/keep their own doc unverified
+      // (signup writes isVerified: false) but never set it to true themselves.
       allow create: if request.auth != null &&
         (request.auth.uid == userId ||
          (request.resource.data.isMock == true && isAdmin())) &&
-        request.resource.data.role in ['petOwner', 'serviceProvider'];
+        request.resource.data.role in ['petOwner', 'serviceProvider'] &&
+        (isAdmin() || request.resource.data.get('isVerified', false) == false);
       // Rating aggregates (ratingAverage/reviewCount) are written exclusively by the
       // onReviewWrite Cloud Function (Admin SDK bypasses these rules) — no client
       // branch allows writing those fields, so a review can't be forged by any
@@ -43,7 +47,10 @@ service cloud.firestore {
       allow update: if request.auth != null &&
         (request.auth.uid == userId || isAdmin()) &&
         !request.resource.data.diff(resource.data).affectedKeys()
-          .hasAny(['role', 'userType', 'ratingAverage', 'reviewCount']);
+          .hasAny(['role', 'userType', 'ratingAverage', 'reviewCount']) &&
+        (isAdmin() ||
+         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isVerified']) ||
+         request.resource.data.isVerified == false);
       allow delete: if request.auth != null &&
         (request.auth.uid == userId ||
          (resource.data.isMock == true && isAdmin()));
@@ -355,11 +362,24 @@ service cloud.firestore {
     // Restored: this collection had no rule at all (default-deny), which was
     // silently blocking AdminRepository.getAdminStats()/watchPendingVerifications()
     // for every admin, not just non-admins.
+    //
+    // Create: a provider files their own request, always as 'pending', and can
+    // only set the submission fields signup_screen.dart writes — never review
+    // fields (reviewedBy/notes/resolvedAt). Update: admin-only, so a provider
+    // can't swap their ID/selfie photos after submission or self-resolve the
+    // request out of the review queue.
     match /verification_requests/{requestId} {
-      allow create: if request.auth != null && request.resource.data.userId == request.auth.uid;
-      allow read, update: if request.auth != null && (
+      allow create: if request.auth != null &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.keys().hasOnly([
+          'userId', 'userName', 'status', 'documents',
+          'idPhotoUrl', 'selfieUrl', 'requestedAt'
+        ]);
+      allow read: if request.auth != null && (
         isAdmin() || resource.data.userId == request.auth.uid
       );
+      allow update: if request.auth != null && isAdmin();
       allow delete: if false;
     }
 

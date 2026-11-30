@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/features/admin/domain/entities/report_model.dart';
+import 'package:petpal/features/admin/domain/entities/verification_request.dart';
 import 'package:petpal/features/admin/presentation/providers/admin_providers.dart';
 import 'package:petpal/features/admin/presentation/widgets/admin_theme.dart';
 import 'package:petpal/features/admin/presentation/widgets/global_alert_creator.dart';
@@ -26,13 +27,20 @@ class AdminDashboardTab extends ConsumerWidget {
     final reportsCount =
         reportsAsync.hasValue ? reports.length : stats?['openReports'];
 
+    // Resolve the provider's name: denormalized on the request, else a cached
+    // lookup, else the shortened UID as a last resort.
+    String nameFor(VerificationRequest v) =>
+        v.resolvedUserName ??
+        ref.watch(userDisplayNameProvider(v.userId)).valueOrNull ??
+        _short(v.userId);
+
     final work = <_WorkItem>[
       for (final v in verifs)
         _WorkItem(
           icon: Icons.verified_user_outlined,
           accent: AppColors.warning,
           title: 'בקשת אימות ספק',
-          subtitle: 'משתמש ${_short(v.userId)} · ${v.documents.length} מסמכים',
+          subtitle: '${nameFor(v)} · ${v.documents.length} מסמכים',
           date: v.requestedAt,
           onTap: () => context.push('/admin/verification'),
         ),

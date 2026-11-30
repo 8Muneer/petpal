@@ -1,0 +1,157 @@
+// End-to-end provider verification flow against the real firestore.rules +
+// storage.rules, mirroring what signup_screen.dart and AdminRepository do:
+// signup -> ID + live selfie upload -> pending request -> admin approve /
+// reject. Run with `npm run test:flow` from functions/, or `npm test`.
+
+import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
+import { readFileSync } from 'fs';
+import {
+  setDoc, doc, addDoc, updateDoc, getDoc, getDocs, collection, query, where,
+  writeBatch, serverTimestamp,
+} from 'firebase/firestore';
+import { ref, uploadBytes, getBytes } from 'firebase/storage';
+
+const testEnv = await initializeTestEnvironment({
+  projectId: 'petpal-platform',
+  firestore: { rules: readFileSync('firestore.rules', 'utf8') },
+  storage: { rules: readFileSync('storage.rules', 'utf8') },
+});
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+
+async function check(name, fn) {
+  try {
+    await fn();
+    pass++;
+    console.log('PASS:', name);
+  } catch (e) {
+    fail++;
+    failures.push(name);
+    console.log('FAIL:', name, '—', e.message);
+  }
+}
+
+const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+const asImage = { contentType: 'image/jpeg' };
+
+// Admin: Firestore role (isAdmin()) + custom claim (Storage), as setUserRole sets both.
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'users/admin1'), { role: 'admin', name: 'Admin' });
+});
+const admin = testEnv.authenticatedContext('admin1', { role: 'admin' });
+
+// Same writes, same order as signup_screen.dart.
+async function signupProvider(uid, name, { failFirstUpload = false } = {}) {
+  const ctx = testEnv.authenticatedContext(uid, {});
+  const db = ctx.firestore();
+  const storage = ctx.storage();
+  await setDoc(doc(db, `users/${uid}`), {
+    uid, name, email: `${uid}@x.com`, phone: '050',
+    role: 'serviceProvider', isVerified: false,
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+  }, { merge: true });
+
+  if (failFirstUpload) {
+    // First attempt fails (rejected upload) — no request must be created.
+    await assertFails(uploadBytes(ref(storage, `selfie_photos/${uid}`), jpeg, { contentType: 'text/plain' }));
+  }
+
+  await uploadBytes(ref(storage, `id_photos/${uid}`), jpeg, asImage);
+  await uploadBytes(ref(storage, `selfie_photos/${uid}`), jpeg, asImage);
+  const idPhotoUrl = `gs://petpal-platform/id_photos/${uid}`;
+  const selfieUrl = `gs://petpal-platform/selfie_photos/${uid}`;
+  const reqRef = await addDoc(collection(db, 'verification_requests'), {
+    userId: uid, userName: name, status: 'pending',
+    idPhotoUrl, selfieUrl, documents: [idPhotoUrl, selfieUrl],
+    requestedAt: serverTimestamp(),
+  });
+  return reqRef.id;
+}
+
+// Same batch as AdminRepository.updateVerificationStatus.
+async function adminResolve(requestId, userId, status, notes) {
+  const db = admin.firestore();
+  const batch = writeBatch(db);
+  batch.update(doc(db, `verification_requests/${requestId}`), {
+    status, notes, reviewedBy: 'admin1', resolvedAt: serverTimestamp(),
+  });
+  if (status === 'approved') batch.update(doc(db, `users/${userId}`), { isVerified: true });
+  await batch.commit();
+}
+
+let approveId;
+let rejectId;
+
+await check('provider A signs up: users doc + ID + live selfie + pending request', async () => {
+  approveId = await assertSucceeds(signupProvider('provA', 'Dana'));
+});
+
+await check('provider B: failed selfie upload, then retry succeeds (one request)', async () => {
+  rejectId = await assertSucceeds(signupProvider('provB', 'Yossi', { failFirstUpload: true }));
+  const snap = await getDocs(query(collection(admin.firestore(), 'verification_requests'),
+    where('userId', '==', 'provB')));
+  if (snap.size !== 1) throw new Error(`expected 1 request for provB, got ${snap.size}`);
+});
+
+await check('admin sees both in the pending queue', async () => {
+  const snap = await getDocs(query(collection(admin.firestore(), 'verification_requests'),
+    where('status', '==', 'pending')));
+  const ids = snap.docs.map((d) => d.id);
+  if (!ids.includes(approveId) || !ids.includes(rejectId)) throw new Error(`queue: ${ids}`);
+});
+
+await check('admin can open both the ID photo and the live selfie', async () => {
+  const storage = admin.storage();
+  await assertSucceeds(getBytes(ref(storage, 'id_photos/provA')));
+  await assertSucceeds(getBytes(ref(storage, 'selfie_photos/provA')));
+});
+
+await check('another provider cannot view provider A\'s selfie or request', async () => {
+  const other = testEnv.authenticatedContext('provB', {});
+  await assertFails(getBytes(ref(other.storage(), 'selfie_photos/provA')));
+  await assertFails(getDoc(doc(other.firestore(), `verification_requests/${approveId}`)));
+});
+
+await check('provider A cannot approve themselves before review', async () => {
+  const db = testEnv.authenticatedContext('provA', {}).firestore();
+  await assertFails(updateDoc(doc(db, `verification_requests/${approveId}`), { status: 'approved' }));
+  await assertFails(updateDoc(doc(db, 'users/provA'), { isVerified: true }));
+});
+
+await check('admin APPROVES provider A', async () => {
+  await assertSucceeds(adminResolve(approveId, 'provA', 'approved', 'ID matches face'));
+});
+
+await check('provider A is now verified and sees the approved request', async () => {
+  const db = testEnv.authenticatedContext('provA', {}).firestore();
+  const user = await getDoc(doc(db, 'users/provA'));
+  const req = await getDoc(doc(db, `verification_requests/${approveId}`));
+  if (user.data().isVerified !== true) throw new Error('isVerified not true');
+  if (req.data().status !== 'approved') throw new Error(`status ${req.data().status}`);
+});
+
+await check('admin REJECTS provider B', async () => {
+  await assertSucceeds(adminResolve(rejectId, 'provB', 'rejected', 'Selfie does not match ID'));
+});
+
+await check('provider B stays unverified and sees the rejection + note', async () => {
+  const db = testEnv.authenticatedContext('provB', {}).firestore();
+  const user = await getDoc(doc(db, 'users/provB'));
+  const req = await getDoc(doc(db, `verification_requests/${rejectId}`));
+  if (user.data().isVerified !== false) throw new Error('isVerified changed');
+  if (req.data().status !== 'rejected') throw new Error(`status ${req.data().status}`);
+  if (req.data().notes !== 'Selfie does not match ID') throw new Error('note missing');
+});
+
+await check('rejected provider B cannot overturn the rejection', async () => {
+  const db = testEnv.authenticatedContext('provB', {}).firestore();
+  await assertFails(updateDoc(doc(db, `verification_requests/${rejectId}`), { status: 'pending' }));
+  await assertFails(updateDoc(doc(db, 'users/provB'), { isVerified: true }));
+});
+
+console.log(`\n${pass} passed, ${fail} failed`);
+if (failures.length) console.log('Failed:', failures.join(', '));
+await testEnv.cleanup();
+process.exit(fail > 0 ? 1 : 0);
