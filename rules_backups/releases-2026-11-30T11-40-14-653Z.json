@@ -1,0 +1,16 @@
+{
+  "releases": [
+    {
+      "name": "projects/petpal-platform/releases/cloud.firestore",
+      "rulesetName": "projects/petpal-platform/rulesets/7a80bd2f-4f28-402a-a6e5-990ee4a59e1c",
+      "createTime": "2026-01-24T01:57:19.627800Z",
+      "updateTime": "2026-07-05T14:45:55.612759Z"
+    },
+    {
+      "name": "projects/petpal-platform/releases/firebase.storage/petpal-platform.firebasestorage.app",
+      "rulesetName": "projects/petpal-platform/rulesets/30374865-9cbd-4222-8ea3-df4909066c10",
+      "createTime": "2026-02-15T01:42:20.911236Z",
+      "updateTime": "2026-07-11T13:27:37.914965Z"
+    }
+  ]
+}
