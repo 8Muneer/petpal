@@ -40,9 +40,13 @@ class _SignupScreenState extends State<SignupScreen>
   String? _passwordError;
   String? _confirmError;
   String? _idPhotoError;
+  String? _selfieError;
 
   XFile?        _idPhoto;
   Uint8List?    _idPhotoBytes;
+
+  XFile?        _selfie;
+  Uint8List?    _selfieBytes;
 
   final _auth              = FirebaseAuth.instance;
   final _usersRef          = FirebaseFirestore.instance.collection('users');
@@ -118,6 +122,19 @@ class _SignupScreenState extends State<SignupScreen>
       _idPhoto      = file;
       _idPhotoBytes = bytes;
       _idPhotoError = null;
+    });
+  }
+
+  Future<void> _captureLiveSelfie() async {
+    // Camera-only, front camera — no gallery path, so the face photo must be
+    // captured live rather than picked from an existing file.
+    final file = await _idPhotoService.captureLiveSelfie();
+    if (file == null) return; // user backed out of the camera
+    final bytes = await file.readAsBytes();
+    setState(() {
+      _selfie      = file;
+      _selfieBytes = bytes;
+      _selfieError = null;
     });
   }
 
@@ -230,6 +247,11 @@ class _SignupScreenState extends State<SignupScreen>
       _snack('יש להעלות צילום תעודה מזהה לצורך אימות זהות', isError: true);
       return;
     }
+    if (!_isPetOwner && _selfie == null) {
+      setState(() => _selfieError = 'יש לצלם תמונת פנים חיה לצורך אימות זהות');
+      _snack('יש לצלם תמונת פנים חיה לצורך אימות זהות', isError: true);
+      return;
+    }
     if (!_formValid) return;
 
     setState(() => _isLoading = true);
@@ -256,13 +278,19 @@ class _SignupScreenState extends State<SignupScreen>
           }, SetOptions(merge: true));
         } catch (_) {}
 
-        if (!_isPetOwner && _idPhoto != null) {
+        if (!_isPetOwner && _idPhoto != null && _selfie != null) {
           try {
             final idPhotoUrl = await _idPhotoService.uploadIdPhoto(uid, _idPhoto!);
+            final selfieUrl  = await _idPhotoService.uploadSelfiePhoto(uid, _selfie!);
             await _verificationsRef.add({
               'userId':      uid,
+              'userName':    _nameCtrl.text.trim(),
               'status':      'pending',
-              'documents':   [idPhotoUrl],
+              // Typed fields let the admin review label each photo; `documents`
+              // is kept for back-compat with the older untyped reader.
+              'idPhotoUrl':  idPhotoUrl,
+              'selfieUrl':   selfieUrl,
+              'documents':   [idPhotoUrl, selfieUrl],
               'requestedAt': FieldValue.serverTimestamp(),
             });
           } catch (_) {
@@ -409,6 +437,7 @@ class _SignupScreenState extends State<SignupScreen>
                             _isPetOwner = v;
                             if (v) {
                               _idPhotoError = null;
+                              _selfieError = null;
                               _phoneError = null;
                             }
                           }),
@@ -417,9 +446,21 @@ class _SignupScreenState extends State<SignupScreen>
                         if (!_isPetOwner) ...[
                           const SizedBox(height: 16),
                           _GlassIdPhotoField(
+                            label: 'תעודה מזהה (לאימות זהות)',
+                            idleText: 'לחץ/י להעלאת תמונה',
+                            icon: Icons.badge_outlined,
                             photoBytes: _idPhotoBytes,
                             errorText: _idPhotoError,
                             onTap: _showIdPhotoPickerSheet,
+                          ),
+                          const SizedBox(height: 12),
+                          _GlassIdPhotoField(
+                            label: 'צילום פנים חי (מצלמה בלבד)',
+                            idleText: 'לחץ/י לצילום סלפי חי',
+                            icon: Icons.face_retouching_natural,
+                            photoBytes: _selfieBytes,
+                            errorText: _selfieError,
+                            onTap: _captureLiveSelfie,
                           ),
                         ],
 
@@ -1068,11 +1109,17 @@ class _GradientButton extends StatelessWidget {
 // ── Glass ID photo field ──────────────────────────────────────────────────────
 
 class _GlassIdPhotoField extends StatelessWidget {
+  final String         label;
+  final String         idleText;
+  final IconData       icon;
   final Uint8List?     photoBytes;
   final String?        errorText;
   final VoidCallback   onTap;
 
   const _GlassIdPhotoField({
+    required this.label,
+    required this.idleText,
+    required this.icon,
     required this.photoBytes,
     required this.errorText,
     required this.onTap,
@@ -1088,7 +1135,7 @@ class _GlassIdPhotoField extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          'תעודה מזהה (לאימות זהות)',
+          label,
           style: TextStyle(
             color: hasError ? AppColors.danger : Colors.white.withValues(alpha: 0.72),
             fontSize: 13,
@@ -1124,7 +1171,7 @@ class _GlassIdPhotoField extends StatelessWidget {
                   child: hasPhoto
                       ? Image.memory(photoBytes!, fit: BoxFit.cover)
                       : Icon(
-                          Icons.badge_outlined,
+                          icon,
                           color: Colors.white.withValues(alpha: 0.60),
                           size: 22,
                         ),
@@ -1132,7 +1179,7 @@ class _GlassIdPhotoField extends StatelessWidget {
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
-                    hasPhoto ? 'תמונה נבחרה — לחץ/י להחלפה' : 'לחץ/י להעלאת תמונה',
+                    hasPhoto ? 'תמונה נבחרה — לחץ/י להחלפה' : idleText,
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 14,

@@ -127,6 +127,17 @@ class AdminRepository {
     await callable.call({'targetUid': targetUid, 'newRole': newRole});
   }
 
+  /// Resolves a user's display name from their UID. Used by admin views that
+  /// only have a UID — e.g. legacy verification requests created before the
+  /// name was denormalized onto the request. Returns null if the user doc is
+  /// missing or has no usable name.
+  Future<String?> getUserName(String userId) async {
+    if (userId.isEmpty) return null;
+    final doc = await _firestore.collection('users').doc(userId).get();
+    final name = doc.data()?['name'];
+    return (name is String && name.trim().isNotEmpty) ? name.trim() : null;
+  }
+
   // --- Sitter Verification ---
   Stream<List<VerificationRequest>> watchPendingVerifications() {
     return _firestore

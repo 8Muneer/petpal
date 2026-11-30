@@ -15,6 +15,14 @@ final pendingVerificationsProvider =
   return ref.watch(adminRepositoryProvider).watchPendingVerifications();
 });
 
+/// Resolves a provider's display name from their UID, cached per-uid so each
+/// name is fetched at most once. Used as a fallback for legacy verification
+/// requests that don't carry a denormalized `userName`.
+final userDisplayNameProvider =
+    FutureProvider.autoDispose.family<String?, String>((ref, uid) {
+  return ref.watch(adminRepositoryProvider).getUserName(uid);
+});
+
 /// Live queue of open content reports awaiting moderation.
 final openReportsProvider =
     StreamProvider.autoDispose<List<ContentReport>>((ref) {
