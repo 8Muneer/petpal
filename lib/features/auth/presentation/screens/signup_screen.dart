@@ -1,6 +1,5 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
@@ -122,8 +121,30 @@ class _SignupScreenState extends State<SignupScreen>
         _confirmError = v != _passwordCtrl.text ? 'הסיסמאות אינן תואמות' : null;
       });
 
+  /// image_picker throws (rather than returning null) when the OS denies
+  /// camera/photo access — e.g. the user tapped "Don't Allow" once, after which
+  /// iOS never re-prompts. Explain how to re-enable it instead of failing silently.
+  void _onPickerError(PlatformException e) {
+    if (!mounted) return;
+    _snack(
+      switch (e.code) {
+        'camera_access_denied' =>
+          'אין הרשאה למצלמה. יש לאפשר גישה למצלמה עבור PetPal בהגדרות המכשיר ולנסות שוב.',
+        'photo_access_denied' =>
+          'אין הרשאה לגלריה. יש לאפשר גישה לתמונות עבור PetPal בהגדרות המכשיר ולנסות שוב.',
+        _ => 'לא ניתן לפתוח את המצלמה כרגע. נסה/י שוב.',
+      },
+      isError: true,
+    );
+  }
+
   Future<void> _pickIdPhoto(ImageSource source) async {
-    final file = await _idPhotoService.pickImage(source);
+    final XFile? file;
+    try {
+      file = await _idPhotoService.pickImage(source);
+    } on PlatformException catch (e) {
+      return _onPickerError(e);
+    }
     if (file == null) return; // user cancelled
     final bytes = await file.readAsBytes();
     setState(() {
@@ -136,7 +157,12 @@ class _SignupScreenState extends State<SignupScreen>
   Future<void> _captureLiveSelfie() async {
     // Camera-only, front camera — no gallery path, so the face photo must be
     // captured live rather than picked from an existing file.
-    final file = await _idPhotoService.captureLiveSelfie();
+    final XFile? file;
+    try {
+      file = await _idPhotoService.captureLiveSelfie();
+    } on PlatformException catch (e) {
+      return _onPickerError(e);
+    }
     if (file == null) return; // user backed out of the camera
     final bytes = await file.readAsBytes();
     setState(() {
