@@ -125,6 +125,10 @@ await check('[A4] author cannot set the comment count', async () => {
 await check('[A4] author cannot add fake likes to their own post', async () => {
   await assertFails(updateDoc(doc(db('alice'), 'posts/p1'), { likes: ['x', 'y', 'z'] }));
 });
+await check('[A4] clients cannot forge or read comment-counter markers', async () => {
+  await assertFails(setDoc(doc(db('mallory'), 'posts/p1/countedComments/fake1'), { countedAt: 1 }));
+  await assertFails(getDoc(doc(db('alice'), 'posts/p1/countedComments/fake1')));
+});
 await check('[A4] any user can still comment', async () => {
   await assertSucceeds(addDoc(collection(db('bob'), 'posts/p1/comments'), {
     authorUid: 'bob', text: 'nice', createdAt: serverTimestamp(),

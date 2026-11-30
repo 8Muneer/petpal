@@ -643,34 +643,54 @@ exports.onMessageCreate = functions.firestore
  * Keeps posts/{postId}.commentCount in sync with its comments subcollection.
  * firestore.rules forbid clients from writing commentCount at all, so this is
  * the only writer — the count can't be inflated or zeroed from the app.
+ *
+ * Firestore triggers are delivered at least once and in no guaranteed order,
+ * so each comment that has been counted gets a marker doc at
+ * posts/{postId}/countedComments/{commentId} (no client access — there's no
+ * rule for it). Marker and count change in the same transaction, which makes
+ * both triggers idempotent: a duplicate create finds the marker and does
+ * nothing, a duplicate delete finds no marker and does nothing, and a create
+ * processed after its comment was already deleted sees the comment gone and
+ * does nothing. Comments created before these triggers existed have no
+ * marker, so deleting one leaves the count unchanged — the same as before.
  */
 exports.onCommentCreate = functions.firestore
   .document('posts/{postId}/comments/{commentId}')
   .onCreate(async (snap, context) => {
-    await adjustCommentCount(context.params.postId, 1);
+    const { postRef, commentRef, markerRef } = commentCounterRefs(context.params);
+    await admin.firestore().runTransaction(async (tx) => {
+      const [marker, comment, post] = await tx.getAll(markerRef, commentRef, postRef);
+      if (marker.exists || !comment.exists || !post.exists) return;
+      tx.set(markerRef, { countedAt: admin.firestore.FieldValue.serverTimestamp() });
+      tx.update(postRef, { commentCount: Math.max(0, post.data().commentCount || 0) + 1 });
+    });
     return null;
   });
 
 exports.onCommentDelete = functions.firestore
   .document('posts/{postId}/comments/{commentId}')
   .onDelete(async (snap, context) => {
-    await adjustCommentCount(context.params.postId, -1);
+    const { postRef, markerRef } = commentCounterRefs(context.params);
+    await admin.firestore().runTransaction(async (tx) => {
+      const [marker, post] = await tx.getAll(markerRef, postRef);
+      if (!marker.exists) return;
+      tx.delete(markerRef);
+      // The post may already be gone: onPostDelete removes a deleted post's
+      // comments, firing this trigger after the post itself no longer exists.
+      if (post.exists) {
+        tx.update(postRef, { commentCount: Math.max(0, (post.data().commentCount || 0) - 1) });
+      }
+    });
     return null;
   });
 
-/**
- * Adds [delta] to a post's commentCount, never below zero. A no-op when the
- * post is gone — onPostDelete removes a deleted post's comments, and each of
- * those deletes fires onCommentDelete after the post itself no longer exists.
- */
-async function adjustCommentCount(postId, delta) {
+function commentCounterRefs({ postId, commentId }) {
   const postRef = admin.firestore().collection('posts').doc(postId);
-  await admin.firestore().runTransaction(async (tx) => {
-    const post = await tx.get(postRef);
-    if (!post.exists) return;
-    const current = post.data().commentCount || 0;
-    tx.update(postRef, { commentCount: Math.max(0, current + delta) });
-  });
+  return {
+    postRef,
+    commentRef: postRef.collection('comments').doc(commentId),
+    markerRef: postRef.collection('countedComments').doc(commentId),
+  };
 }
 
 /**
@@ -1407,20 +1427,44 @@ exports.setUserRole = functions.https.onCall(async (data, context) => {
 
   const db = admin.firestore();
   const callerRef = db.collection('users').doc(context.auth.uid);
-  const callerSnap = await callerRef.get();
-  if (callerSnap.data()?.role !== 'admin') {
-    throw new functions.https.HttpsError(
-      'permission-denied',
-      'Only an admin can change a user\'s role.'
-    );
-  }
-
   const targetRef = db.collection('users').doc(targetUid);
-  const targetSnap = await targetRef.get();
-  if (!targetSnap.exists) {
-    throw new functions.https.HttpsError('not-found', 'Target user not found.');
-  }
-  const previousRole = targetSnap.data()?.role || null;
+
+  // The caller check, the last-admin check and the role write run in one
+  // transaction. Done as separate reads, two admins demoting each other at
+  // the same moment would each see "2 admins" and both succeed, leaving none.
+  // Reading every admin doc inside the transaction makes the two writes
+  // conflict, so one retries, sees a single admin left, and is refused.
+  const { callerSnap, targetSnap, previousRole } = await db.runTransaction(async (tx) => {
+    const [caller, target] = await tx.getAll(callerRef, targetRef);
+    if (caller.data()?.role !== 'admin') {
+      throw new functions.https.HttpsError(
+        'permission-denied',
+        'Only an admin can change a user\'s role.'
+      );
+    }
+    if (!target.exists) {
+      throw new functions.https.HttpsError('not-found', 'Target user not found.');
+    }
+    const prev = target.data()?.role || null;
+
+    // Demoting the last admin would lock everyone out of admin tooling —
+    // including the ability to promote a new admin back in. Only real admins
+    // count: seeded mock admin docs (seedMockAdmins) have no Auth account, so
+    // they can't sign in and must not make the last real admin look redundant.
+    if (prev === 'admin' && newRole !== 'admin') {
+      const admins = await tx.get(db.collection('users').where('role', '==', 'admin'));
+      const realAdmins = admins.docs.filter((d) => d.data().isMock !== true).length;
+      if (realAdmins <= 1) {
+        throw new functions.https.HttpsError(
+          'failed-precondition',
+          'Cannot remove the last remaining admin.'
+        );
+      }
+    }
+
+    if (prev !== newRole) tx.update(targetRef, { role: newRole, userType: newRole });
+    return { callerSnap: caller, targetSnap: target, previousRole: prev };
+  });
 
   if (previousRole === newRole) {
     // Still (re-)set the custom claim even on a no-op Firestore change — this
@@ -1430,27 +1474,6 @@ exports.setUserRole = functions.https.onCall(async (data, context) => {
     await admin.auth().setCustomUserClaims(targetUid, { role: newRole });
     return { success: true, unchanged: true };
   }
-
-  // Demoting the last admin would lock everyone out of admin tooling —
-  // including the ability to promote a new admin back in. Only real admins
-  // count: seeded mock admin docs (seedMockAdmins) have no Auth account, so
-  // they can't sign in and must not make the last real admin look redundant.
-  if (previousRole === 'admin' && newRole !== 'admin') {
-    const admins = db.collection('users').where('role', '==', 'admin');
-    const [allSnap, mockSnap] = await Promise.all([
-      admins.count().get(),
-      admins.where('isMock', '==', true).count().get(),
-    ]);
-    const realAdmins = (allSnap.data().count || 0) - (mockSnap.data().count || 0);
-    if (realAdmins <= 1) {
-      throw new functions.https.HttpsError(
-        'failed-precondition',
-        'Cannot remove the last remaining admin.'
-      );
-    }
-  }
-
-  await targetRef.update({ role: newRole, userType: newRole });
 
   // Custom claims back the storage.rules poi_images admin check — Storage
   // rules can't query Firestore the way Firestore rules' isAdmin() can, so
