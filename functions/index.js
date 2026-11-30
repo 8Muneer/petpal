@@ -640,6 +640,40 @@ exports.onMessageCreate = functions.firestore
   });
 
 /**
+ * Keeps posts/{postId}.commentCount in sync with its comments subcollection.
+ * firestore.rules forbid clients from writing commentCount at all, so this is
+ * the only writer — the count can't be inflated or zeroed from the app.
+ */
+exports.onCommentCreate = functions.firestore
+  .document('posts/{postId}/comments/{commentId}')
+  .onCreate(async (snap, context) => {
+    await adjustCommentCount(context.params.postId, 1);
+    return null;
+  });
+
+exports.onCommentDelete = functions.firestore
+  .document('posts/{postId}/comments/{commentId}')
+  .onDelete(async (snap, context) => {
+    await adjustCommentCount(context.params.postId, -1);
+    return null;
+  });
+
+/**
+ * Adds [delta] to a post's commentCount, never below zero. A no-op when the
+ * post is gone — onPostDelete removes a deleted post's comments, and each of
+ * those deletes fires onCommentDelete after the post itself no longer exists.
+ */
+async function adjustCommentCount(postId, delta) {
+  const postRef = admin.firestore().collection('posts').doc(postId);
+  await admin.firestore().runTransaction(async (tx) => {
+    const post = await tx.get(postRef);
+    if (!post.exists) return;
+    const current = post.data().commentCount || 0;
+    tx.update(postRef, { commentCount: Math.max(0, current + delta) });
+  });
+}
+
+/**
  * Triggered when a post document is deleted.
  * Cleans up all comments in the nested subcollection in chunks of 100 docs.
  */
@@ -1398,13 +1432,17 @@ exports.setUserRole = functions.https.onCall(async (data, context) => {
   }
 
   // Demoting the last admin would lock everyone out of admin tooling —
-  // including the ability to promote a new admin back in.
+  // including the ability to promote a new admin back in. Only real admins
+  // count: seeded mock admin docs (seedMockAdmins) have no Auth account, so
+  // they can't sign in and must not make the last real admin look redundant.
   if (previousRole === 'admin' && newRole !== 'admin') {
-    const adminCountSnap = await db.collection('users')
-      .where('role', '==', 'admin')
-      .count()
-      .get();
-    if ((adminCountSnap.data().count || 0) <= 1) {
+    const admins = db.collection('users').where('role', '==', 'admin');
+    const [allSnap, mockSnap] = await Promise.all([
+      admins.count().get(),
+      admins.where('isMock', '==', true).count().get(),
+    ]);
+    const realAdmins = (allSnap.data().count || 0) - (mockSnap.data().count || 0);
+    if (realAdmins <= 1) {
       throw new functions.https.HttpsError(
         'failed-precondition',
         'Cannot remove the last remaining admin.'
@@ -1456,6 +1494,17 @@ exports.seedMockAdmins = functions.https.onCall(async (data, context) => {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
 
+  // Admin-only, like the seeding UI that calls it. Without this, any signed-in
+  // user could write role:'admin' docs with arbitrary content.
+  const db = admin.firestore();
+  const callerSnap = await db.collection('users').doc(context.auth.uid).get();
+  if (callerSnap.data()?.role !== 'admin') {
+    throw new functions.https.HttpsError(
+      'permission-denied',
+      'Only an admin can seed demo data.'
+    );
+  }
+
   const admins = data && Array.isArray(data.admins) ? data.admins : [];
   if (admins.length === 0 || admins.length > 10) {
     throw new functions.https.HttpsError(
@@ -1464,7 +1513,6 @@ exports.seedMockAdmins = functions.https.onCall(async (data, context) => {
     );
   }
 
-  const db = admin.firestore();
   const batch = db.batch();
   admins.forEach((profile, i) => {
     const uid = `seed_admin_${i}`;

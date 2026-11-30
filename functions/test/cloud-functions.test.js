@@ -109,6 +109,68 @@ async function main() {
     report('demoting the last remaining admin is blocked', false);
   } catch (e) { report('demoting the last remaining admin is blocked', e.code === 'failed-precondition', e.code); }
 
+  // ── seedMockAdmins: admin-only (Phase A, SEC-2) ─────────────────────────────
+
+  const seed = test.wrap(myFunctions.seedMockAdmins);
+  const mockAdmins = { admins: [{ name: 'Mock A' }, { name: 'Mock B' }, { name: 'Mock C' }] };
+
+  try {
+    await seed(mockAdmins, { auth: { uid: 'rando' } });
+    report('non-admin cannot seed mock admin docs', false);
+  } catch (e) { report('non-admin cannot seed mock admin docs', e.code === 'permission-denied', e.code); }
+
+  try {
+    await seed(mockAdmins, {});
+    report('unauthenticated seeding is denied', false);
+  } catch (e) { report('unauthenticated seeding is denied', e.code === 'unauthenticated', e.code); }
+
+  const seeded = await seed(mockAdmins, { auth: { uid: 'admin1' } });
+  report('admin can still seed mock admin docs', seeded.success === true && seeded.count === 3);
+
+  // With 3 mock admin docs present, admin1 is still the only REAL admin.
+  try {
+    await wrapped({ targetUid: 'admin1', newRole: 'petOwner' }, { auth: { uid: 'admin1' } });
+    report('mock admin docs do not let the last real admin be demoted', false);
+  } catch (e) {
+    report('mock admin docs do not let the last real admin be demoted', e.code === 'failed-precondition', e.code);
+  }
+  const admin1After = await db.collection('users').doc('admin1').get();
+  report('last real admin keeps the admin role', admin1After.data().role === 'admin');
+
+  // ── Comment count is server-maintained (Phase A, SEC-6) ─────────────────────
+
+  const onCreate = myFunctions.onCommentCreate && test.wrap(myFunctions.onCommentCreate);
+  const onDelete = myFunctions.onCommentDelete && test.wrap(myFunctions.onCommentDelete);
+  report('onCommentCreate/onCommentDelete triggers exist', Boolean(onCreate && onDelete));
+  if (onCreate && onDelete) {
+    await db.collection('posts').doc('cp1').set({ authorUid: 'rando', commentCount: 0, likes: [] });
+    const commentPath = 'posts/cp1/comments/c1';
+    const snap = test.firestore.makeDocumentSnapshot({ authorUid: 'target', text: 'hi' }, commentPath);
+    const ctx = { params: { postId: 'cp1', commentId: 'c1' } };
+
+    await onCreate(snap, ctx);
+    await onCreate(test.firestore.makeDocumentSnapshot({ text: 'yo' }, 'posts/cp1/comments/c2'),
+      { params: { postId: 'cp1', commentId: 'c2' } });
+    report('comment count increments on each new comment',
+      (await db.collection('posts').doc('cp1').get()).data().commentCount === 2);
+
+    await onDelete(snap, ctx);
+    report('comment count decrements when a comment is deleted',
+      (await db.collection('posts').doc('cp1').get()).data().commentCount === 1);
+
+    await db.collection('posts').doc('cp1').update({ commentCount: 0 });
+    await onDelete(snap, ctx);
+    report('comment count never goes below zero',
+      (await db.collection('posts').doc('cp1').get()).data().commentCount === 0);
+
+    await db.collection('posts').doc('cp1').delete();
+    let threw = false;
+    try { await onDelete(snap, ctx); } catch (_) { threw = true; }
+    report('deleting comments of an already-deleted post does not error', !threw);
+    report('no post doc is resurrected by the delete trigger',
+      !(await db.collection('posts').doc('cp1').get()).exists);
+  }
+
   console.log(`\n${pass} passed, ${fail} failed`);
   if (failures.length) console.log('Failed:', failures.join(', '));
   process.exit(fail > 0 ? 1 : 0);
