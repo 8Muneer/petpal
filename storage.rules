@@ -42,16 +42,17 @@ service firebase.storage {
       allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
     }
 
-    // Walk service images — any authenticated provider can write
+    // Legacy service-image paths. The app no longer uploads here, and the old
+    // rule let any signed-in user overwrite any file under them, so they're
+    // read-only now — any files already stored stay viewable.
     match /walk_services/{allPaths=**} {
       allow read:  if request.auth != null;
-      allow write: if request.auth != null && isValidImage();
+      allow write: if false;
     }
 
-    // Sitting service images
     match /sitting_services/{allPaths=**} {
       allow read:  if request.auth != null;
-      allow write: if request.auth != null && isValidImage();
+      allow write: if false;
     }
 
     // Lost & Found images — publicly readable; scoped per user so no one can
@@ -61,10 +62,20 @@ service firebase.storage {
       allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
     }
 
-    // Feed / community post images
-    match /post_images/{allPaths=**} {
+    // Feed / community post images, stored per uploader so only the owner can
+    // write or delete them (same pattern as lost_found/ and pets/).
+    match /post_images/{userId}/{fileName} {
       allow read:  if request.auth != null;
-      allow write: if request.auth != null && isValidImage();
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
+    }
+
+    // Legacy flat-path post images (post_images/{postId}_...), uploaded before
+    // images were stored per user. Readable so existing posts keep their
+    // pictures; no client can overwrite or delete them, since the flat path
+    // doesn't record who owns the file.
+    match /post_images/{fileName} {
+      allow read:  if request.auth != null;
+      allow write: if false;
     }
 
     // POI images — uploaded by the admin POI editor.

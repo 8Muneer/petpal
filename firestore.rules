@@ -32,11 +32,14 @@ service cloud.firestore {
       // isVerified is granted only by an admin approving a verification request
       // (or admin seeding) — a user can create/keep their own doc unverified
       // (signup writes isVerified: false) but never set it to true themselves.
+      // isMock is likewise admin-only: a user who marks their own doc as mock
+      // would have it swept up (deleted) by the admin's demo-data cleanup.
       allow create: if request.auth != null &&
         (request.auth.uid == userId ||
          (request.resource.data.isMock == true && isAdmin())) &&
         request.resource.data.role in ['petOwner', 'serviceProvider'] &&
-        (isAdmin() || request.resource.data.get('isVerified', false) == false);
+        (isAdmin() || request.resource.data.get('isVerified', false) == false) &&
+        (isAdmin() || request.resource.data.get('isMock', false) == false);
       // Rating aggregates (ratingAverage/reviewCount) are written exclusively by the
       // onReviewWrite Cloud Function (Admin SDK bypasses these rules) — no client
       // branch allows writing those fields, so a review can't be forged by any
@@ -44,13 +47,17 @@ service cloud.firestore {
       // Admins may edit any other user's document (status, verification)
       // for moderation — but role/userType stays off-limits even for admins here,
       // since role changes must go through setUserRole (audited, last-admin-safe).
+      // isActive (the admin ban switch) and isMock are admin-only, so a banned
+      // user can't reactivate themselves.
       allow update: if request.auth != null &&
         (request.auth.uid == userId || isAdmin()) &&
         !request.resource.data.diff(resource.data).affectedKeys()
           .hasAny(['role', 'userType', 'ratingAverage', 'reviewCount']) &&
         (isAdmin() ||
          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isVerified']) ||
-         request.resource.data.isVerified == false);
+         request.resource.data.isVerified == false) &&
+        (isAdmin() ||
+         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isActive', 'isMock']));
       allow delete: if request.auth != null &&
         (request.auth.uid == userId ||
          (resource.data.isMock == true && isAdmin()));
@@ -68,23 +75,43 @@ service cloud.firestore {
     }
 
     match /posts/{postId} {
+      // A likes change may only add or remove the caller's own uid — one entry,
+      // no duplicates — so nobody can forge, wipe or strip other users' likes.
+      // A no-op (liking an already-liked post via arrayUnion) also passes.
+      function isOwnLikeToggle() {
+        let before = resource.data.get('likes', []).toSet();
+        let after = request.resource.data.get('likes', []);
+        let added = after.toSet().difference(before);
+        let removed = before.difference(after.toSet());
+        return after.size() == after.toSet().size() &&
+          added.size() + removed.size() <= 1 &&
+          added.union(removed).hasOnly([request.auth.uid]);
+      }
+
       allow read: if true;
+      // New posts start with no likes and no comments; commentCount is kept
+      // by the onCommentCreate/onCommentDelete Cloud Functions (Admin SDK).
       allow create: if request.auth != null && (
-        request.resource.data.authorUid == request.auth.uid ||
+        (request.resource.data.authorUid == request.auth.uid &&
+         request.resource.data.get('likes', []).size() == 0 &&
+         request.resource.data.get('commentCount', 0) == 0 &&
+         request.resource.data.get('isMock', false) == false) ||
         (request.resource.data.isMock == true && isAdmin())
       );
-      allow update: if request.auth != null && (
-        // Author can edit their own post (content, images, etc.)
-        request.auth.uid == resource.data.authorUid ||
-        // Any authenticated user may like/unlike or increment commentCount —
-        // and may touch NOTHING else (an allow-list, so fields like imageUrls
-        // or likes-forging on other keys can't ride along).
-        request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['likes', 'commentCount'])
-      );
+      // authorUid, commentCount, createdAt and isMock are never client-editable
+      // after creation. The author may edit everything else on their post;
+      // anyone else may only toggle their own like.
+      allow update: if request.auth != null &&
+        !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['authorUid', 'commentCount', 'createdAt', 'isMock']) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['likes']) ||
+         isOwnLikeToggle()) &&
+        (request.auth.uid == resource.data.authorUid ||
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']));
+      // Admins may remove any post (moderation). Its comments are cleaned up
+      // by the onPostDelete Cloud Function.
       allow delete: if request.auth != null && (
-        request.auth.uid == resource.data.authorUid ||
-        (resource.data.isMock == true && isAdmin())
+        request.auth.uid == resource.data.authorUid || isAdmin()
       );
 
       match /comments/{commentId} {
@@ -92,14 +119,23 @@ service cloud.firestore {
         allow create: if request.auth != null && request.resource.data.authorUid == request.auth.uid;
         allow delete: if request.auth != null && (
           request.auth.uid == resource.data.authorUid ||
-          get(/databases/$(database)/documents/posts/$(postId)).data.authorUid == request.auth.uid
+          get(/databases/$(database)/documents/posts/$(postId)).data.authorUid == request.auth.uid ||
+          isAdmin()
         );
       }
     }
 
     match /walk_requests/{requestId} {
       allow read: if true;
-      allow create: if request.auth != null;
+      // Only in your own name, and always starting open — otherwise anyone
+      // could post requests attributed to another owner, which that owner
+      // couldn't then edit or delete (update/delete are ownerUid-scoped).
+      allow create: if request.auth != null && (
+        (request.resource.data.ownerUid == request.auth.uid &&
+         request.resource.data.status == 'open' &&
+         request.resource.data.get('isMock', false) == false) ||
+        (request.resource.data.isMock == true && isAdmin())
+      );
       // Only the owner edits or closes their own request. Providers never
       // update the request doc from the client — offers live in the
       // applications subcollection, and acceptance is done by the
@@ -141,7 +177,13 @@ service cloud.firestore {
 
     match /sitting_requests/{requestId} {
       allow read: if true;
-      allow create: if request.auth != null;
+      // Same ownership + initial-status guard as walk_requests above.
+      allow create: if request.auth != null && (
+        (request.resource.data.ownerUid == request.auth.uid &&
+         request.resource.data.status == 'open' &&
+         request.resource.data.get('isMock', false) == false) ||
+        (request.resource.data.isMock == true && isAdmin())
+      );
       // Owner-only, mirroring walk_requests above.
       allow update: if request.auth != null &&
         (request.auth.uid == resource.data.ownerUid ||
@@ -456,7 +498,16 @@ service cloud.firestore {
         (resource == null
           ? request.auth.uid in conversationId.split('_')
           : request.auth.uid in resource.data.participants);
-      allow create: if request.auth != null && request.auth.uid in request.resource.data.participants;
+      // Exactly two distinct people, and the doc ID must be their "uidA_uidB"
+      // pair key (either order) — the read rule above trusts that ID, so a
+      // conversation can't be created under an ID naming someone else, and
+      // can't quietly include a third person.
+      allow create: if request.auth != null &&
+        request.resource.data.participants.size() == 2 &&
+        request.resource.data.participants[0] != request.resource.data.participants[1] &&
+        request.auth.uid in request.resource.data.participants &&
+        (conversationId == request.resource.data.participants[0] + '_' + request.resource.data.participants[1] ||
+         conversationId == request.resource.data.participants[1] + '_' + request.resource.data.participants[0]);
       // Participants can update the conversation's live state (last-message
       // preview, photo cache, unread counts) but cannot rewrite who the
       // conversation belongs to or touch any other field — without this,
@@ -478,7 +529,9 @@ service cloud.firestore {
         allow create: if request.auth != null &&
           request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants &&
           request.resource.data.senderId == request.auth.uid;
-        allow delete: if request.auth != null && resource.data.senderId == request.auth.uid;
+        // Admins may delete (never read) a reported message for moderation.
+        allow delete: if request.auth != null &&
+          (resource.data.senderId == request.auth.uid || isAdmin());
       }
     }
   }
