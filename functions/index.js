@@ -1617,10 +1617,9 @@ exports.setUserRole = functions
     // they can't sign in and must not make the last real admin look redundant.
     if (prev === 'admin' && newRole !== 'admin') {
       const admins = await tx.get(db.collection('users').where('role', '==', 'admin'));
-      // Admins whose account deletion is in progress no longer count.
-      const realAdmins = admins.docs
-        .filter((d) => d.data().isMock !== true && d.data().accountDeletion !== 'pending').length;
-      if (realAdmins <= 1) {
+      // Same rule as deleteAccount (accounts.isLastRealAdmin): another real
+      // admin — not mock, not mid-deletion — must remain after this change.
+      if (accounts.isLastRealAdmin(admins.docs, targetUid)) {
         throw new functions.https.HttpsError(
           'failed-precondition',
           'Cannot remove the last remaining admin.'
@@ -1760,6 +1759,10 @@ exports.deleteAccount = functions
         throw new functions.https.HttpsError(
           'failed-precondition', 'The last administrator cannot delete their account.', { reason: 'last_admin' });
       }
+      if (err.code === 'in_progress') {
+        throw new functions.https.HttpsError(
+          'failed-precondition', 'Account deletion is already in progress.', { reason: 'deletion_in_progress' });
+      }
       console.error('[deleteAccount] failed:', protections.sanitize(err));
       throw new functions.https.HttpsError(
         'internal', 'Account deletion did not finish. Please try again.', { reason: 'deletion_incomplete' });
@@ -1767,12 +1770,21 @@ exports.deleteAccount = functions
     return { success: true };
   });
 
-/** PRIV-2 retention: daily purge of decided verification images (see accounts.js). */
-exports.purgeVerificationDocuments = functions.pubsub
-  .schedule('every 24 hours')
+/**
+ * Daily privacy maintenance (one scheduler job for both tasks):
+ *  • PRIV-2 retention — purge verification images decided > 30 days ago;
+ *  • PRIV-1 sweep — second pass over completed account deletions, removing
+ *    anything a still-valid ID token wrote after the first pass.
+ * Each task tolerates per-item failures, which are retried the next day.
+ */
+exports.dailyPrivacyMaintenance = functions
+  .runWith({ timeoutSeconds: 540, memory: '512MB' })
+  .pubsub.schedule('every 24 hours')
   .timeZone('Asia/Jerusalem')
   .onRun(async () => {
-    const purged = await accounts.purgeVerificationDocuments();
-    console.log(`[purgeVerificationDocuments] purged ${purged} request(s)`);
+    const purge = await accounts.purgeVerificationDocuments();
+    const sweep = await accounts.sweepDeletedAccounts();
+    console.log(`[dailyPrivacyMaintenance] verification purged ${purge.purged} (failed ${purge.failed}); ` +
+      `deletions swept ${sweep.swept} (failed ${sweep.failed})`);
     return null;
   });

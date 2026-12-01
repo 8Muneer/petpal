@@ -15,6 +15,11 @@
 //      the user able to sign in and simply retry. Every step is idempotent,
 //      and progress is recorded in account_deletions/{uid} (server-only).
 //
+//  sweepDeletedAccounts() runs the same steps once more for each completed
+//  deletion after SWEEP_DELAY_MS: an ID token issued before the deletion stays
+//  valid for up to an hour, so another signed-in device could still write in
+//  that window. Its leftovers are removed by the sweep.
+//
 //  purgeVerificationDocuments() deletes ID/selfie images once a verification
 //  request has been decided for VERIFICATION_RETENTION_DAYS, keeping only the
 //  decision itself.
@@ -29,6 +34,10 @@ const REAUTH_WINDOW_SECONDS = 5 * 60;
 /** How long ID/selfie images are kept after an admin decision (needs legal sign-off). */
 const VERIFICATION_RETENTION_DAYS = 30;
 const PAGE = 300;
+/** A run that started this recently is treated as still running (function timeout is 9 min). */
+const DELETION_LEASE_MS = 10 * 60 * 1000;
+/** ID tokens live for up to an hour; the post-deletion sweep waits longer than that. */
+const SWEEP_DELAY_MS = 75 * 60 * 1000;
 
 function db() { return admin.firestore(); }
 const { FieldValue, FieldPath } = admin.firestore;
@@ -85,10 +94,19 @@ async function deleteFolder(prefix) {
   await bucket().deleteFiles({ prefix: prefix.endsWith('/') ? prefix : `${prefix}/`, force: true });
 }
 
-/** True if [uid] is the only remaining real (non-mock, not being deleted) admin. */
+/** A real admin: not seeded demo data, and not in the middle of deleting their account. */
+function isRealAdmin(doc) {
+  const data = doc.data() || {};
+  return data.role === 'admin' && data.isMock !== true && data.accountDeletion !== 'pending';
+}
+
+/**
+ * True if no real admin other than [uid] would remain. Counting "the others"
+ * (rather than "real admins including me") keeps the answer right even when
+ * [uid] itself is excluded, e.g. on a retry after its deletion was claimed.
+ */
 function isLastRealAdmin(adminDocs, uid) {
-  const real = adminDocs.filter((d) => d.data().isMock !== true && d.data().accountDeletion !== 'pending');
-  return real.length <= 1 && real.some((d) => d.id === uid);
+  return !adminDocs.some((d) => d.id !== uid && isRealAdmin(d));
 }
 
 /**
@@ -110,11 +128,21 @@ async function claimDeletion(uid, now) {
       }
     }
     const jobSnap = await tx.get(jobRef);
+    const job = jobSnap.exists ? jobSnap.data() : null;
+    // A second request while one is still running (double tap, two devices)
+    // is refused instead of racing it. A run that died without recording its
+    // outcome stops counting as running once the lease passes.
+    const last = job && job.lastAttemptAt && job.lastAttemptAt.toMillis ? job.lastAttemptAt.toMillis() : 0;
+    if (job && job.status === 'in_progress' && now - last < DELETION_LEASE_MS) {
+      const err = new Error('deletion already in progress');
+      err.code = 'in_progress';
+      throw err;
+    }
     if (userSnap.exists) tx.update(userRef, { accountDeletion: 'pending' });
     tx.set(jobRef, {
       status: 'in_progress',
-      startedAt: jobSnap.exists ? jobSnap.data().startedAt : FieldValue.serverTimestamp(),
-      lastAttemptAt: FieldValue.serverTimestamp(),
+      startedAt: (job && job.startedAt) || admin.firestore.Timestamp.fromMillis(now),
+      lastAttemptAt: admin.firestore.Timestamp.fromMillis(now),
       attempts: FieldValue.increment(1),
       expireAt: admin.firestore.Timestamp.fromMillis(now + 90 * 86_400_000),
     }, { merge: true });
@@ -184,13 +212,22 @@ async function deleteAccountData(uid) {
     .where(FieldPath.documentId(), '<', `${uid}__`));
 
   // ── Shared records: anonymize the deleted user's identity ──
+  const ownerBookings = await d.collection('booking_requests').where('ownerUid', '==', uid).get();
+  const providerBookings = await d.collection('booking_requests').where('providerUid', '==', uid).get();
   steps.bookingsAsOwner = await updateQuery(d.collection('booking_requests').where('ownerUid', '==', uid), {
     ownerName: DELETED_NAME, ownerPhotoUrl: FieldValue.delete(), contactPhone: FieldValue.delete(),
-    location: FieldValue.delete(), ownerDeleted: true,
+    location: FieldValue.delete(), petImageUrl: FieldValue.delete(), ownerDeleted: true,
   });
   steps.bookingsAsProvider = await updateQuery(d.collection('booking_requests').where('providerUid', '==', uid), {
     providerName: DELETED_NAME, providerPhotoUrl: FieldValue.delete(), providerDeleted: true,
   });
+  // Booking notifications sent to the other party quote the user's name in
+  // their text ("X sent you a booking request"); they're short-lived alerts,
+  // so they're removed rather than rewritten.
+  steps.otherPartyNotifications = 0;
+  for (const b of [...ownerBookings.docs, ...providerBookings.docs]) {
+    steps.otherPartyNotifications += await deleteQuery(d.collection('notifications').where('data.bookingId', '==', b.id));
+  }
   steps.reviewsWritten = await updateQuery(d.collection('reviews').where('reviewerUid', '==', uid), {
     reviewerName: DELETED_NAME, reviewerPhotoUrl: FieldValue.delete(),
   });
@@ -203,7 +240,11 @@ async function deleteAccountData(uid) {
       [`participantPhotoUrls.${uid}`]: FieldValue.delete(),
       deletedParticipants: FieldValue.arrayUnion(uid),
     });
-    await updateQuery(doc.ref.collection('messages').where('senderId', '==', uid), { senderName: DELETED_NAME });
+    await updateQuery(doc.ref.collection('messages').where('senderId', '==', uid),
+      { senderName: DELETED_NAME, senderPhotoUrl: FieldValue.delete() });
+    // Message alerts to the other participant carry the user's name and text.
+    steps.otherPartyNotifications += await deleteQuery(
+      d.collection('notifications').where('data.conversationId', '==', doc.id));
   }
   steps.conversations = convos.size;
 
@@ -235,12 +276,18 @@ async function deleteAccountForUser(uid, now = Date.now()) {
     } catch (err) {
       if (err.code !== 'auth/user-not-found') throw err;
     }
-    await jobRef.set({ status: 'completed', completedAt: FieldValue.serverTimestamp(), steps }, { merge: true });
+    await jobRef.set({
+      status: 'completed', completedAt: admin.firestore.Timestamp.fromMillis(now), steps, swept: false,
+    }, { merge: true });
     return steps;
   } catch (err) {
     await jobRef.set({
       status: 'failed', failedAt: FieldValue.serverTimestamp(), error: protections.sanitize(err, 160),
     }, { merge: true }).catch(() => {});
+    // The account still exists (Auth is deleted last), so it counts as an
+    // admin again until the user retries. update(), not set(): never recreate
+    // a profile the failed run already removed.
+    await db().collection('users').doc(uid).update({ accountDeletion: 'failed' }).catch(() => {});
     throw err;
   }
 }
@@ -259,35 +306,83 @@ function secondsSinceSignIn(token, nowSeconds = Math.floor(Date.now() / 1000)) {
  */
 async function purgeVerificationDocuments(now = Date.now()) {
   const cutoff = admin.firestore.Timestamp.fromMillis(now - VERIFICATION_RETENTION_DAYS * 86_400_000);
-  const snap = await db().collection('verification_requests').where('resolvedAt', '<', cutoff).limit(500).get();
   let purged = 0;
-  for (const doc of snap.docs) {
-    const r = doc.data();
-    if (r.documentsPurgedAt || !['approved', 'rejected'].includes(r.status)) continue;
-    const mine = await db().collection('verification_requests').where('userId', '==', r.userId).get();
-    const ms = (x) => (x.data().requestedAt && x.data().requestedAt.toMillis ? x.data().requestedAt.toMillis() : 0);
-    const latest = mine.docs.reduce((a, b) => (ms(b) > ms(a) ? b : a), doc);
-    if (latest.id === doc.id) {
-      await deleteFile(r.idPhotoPath || `id_photos/${r.userId}`);
-      await deleteFile(r.selfiePath || `selfie_photos/${r.userId}`);
+  let failed = 0;
+  let cursor = null;
+  // Walk every decided request older than the cutoff, page by page. Already
+  // purged ones are skipped in code: a plain limit() would keep returning the
+  // same first page once it was all purged, and newer requests would never
+  // be reached.
+  for (;;) {
+    let q = db().collection('verification_requests').where('resolvedAt', '<', cutoff)
+      .orderBy('resolvedAt').limit(PAGE);
+    if (cursor) q = q.startAfter(cursor);
+    const snap = await q.get();
+    if (snap.empty) break;
+    for (const doc of snap.docs) {
+      const r = doc.data();
+      if (r.documentsPurgedAt || !['approved', 'rejected'].includes(r.status) || !r.userId) continue;
+      try {
+        const mine = await db().collection('verification_requests').where('userId', '==', r.userId).get();
+        const ms = (x) => (x.data().requestedAt && x.data().requestedAt.toMillis ? x.data().requestedAt.toMillis() : 0);
+        const latest = mine.docs.reduce((a, b) => (ms(b) > ms(a) ? b : a), doc);
+        if (latest.id === doc.id) {
+          await deleteFile(r.idPhotoPath || `id_photos/${r.userId}`);
+          await deleteFile(r.selfiePath || `selfie_photos/${r.userId}`);
+        }
+        // Marked purged only after the files are gone, so a failure is simply
+        // retried on the next daily run.
+        await doc.ref.update({
+          documentsPurgedAt: FieldValue.serverTimestamp(),
+          idPhotoUrl: FieldValue.delete(), selfieUrl: FieldValue.delete(),
+          idPhotoPath: FieldValue.delete(), selfiePath: FieldValue.delete(), documents: [],
+        });
+        purged++;
+      } catch (err) {
+        failed++;
+        console.error('[purgeVerificationDocuments] request failed, will retry:', protections.sanitize(err, 120));
+      }
     }
-    await doc.ref.update({
-      documentsPurgedAt: FieldValue.serverTimestamp(),
-      idPhotoUrl: FieldValue.delete(), selfieUrl: FieldValue.delete(),
-      idPhotoPath: FieldValue.delete(), selfiePath: FieldValue.delete(), documents: [],
-    });
-    purged++;
+    if (snap.size < PAGE) break;
+    cursor = snap.docs[snap.docs.length - 1];
   }
-  return purged;
+  return { purged, failed };
+}
+
+/**
+ * Re-runs the deletion steps once for each account whose deletion completed
+ * more than SWEEP_DELAY_MS ago, removing anything a still-valid ID token
+ * wrote after the first pass. Idempotent; failures are retried next day.
+ */
+async function sweepDeletedAccounts(now = Date.now()) {
+  const snap = await db().collection('account_deletions')
+    .where('status', '==', 'completed').where('swept', '==', false).limit(100).get();
+  let swept = 0;
+  let failed = 0;
+  for (const doc of snap.docs) {
+    const completedAt = doc.data().completedAt;
+    if (!completedAt || !completedAt.toMillis || now - completedAt.toMillis() < SWEEP_DELAY_MS) continue;
+    try {
+      const steps = await deleteAccountData(doc.id);
+      await doc.ref.update({ swept: true, sweptAt: FieldValue.serverTimestamp(), sweepSteps: steps });
+      swept++;
+    } catch (err) {
+      failed++;
+      console.error('[sweepDeletedAccounts] sweep failed, will retry:', protections.sanitize(err, 120));
+    }
+  }
+  return { swept, failed };
 }
 
 module.exports = {
   deleteAccountForUser,
   purgeVerificationDocuments,
+  sweepDeletedAccounts,
   secondsSinceSignIn,
   isLastRealAdmin,
   storagePathFromUrl,
   REAUTH_WINDOW_SECONDS,
   VERIFICATION_RETENTION_DAYS,
+  SWEEP_DELAY_MS,
   DELETED_NAME,
 };
