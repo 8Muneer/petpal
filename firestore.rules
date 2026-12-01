@@ -54,7 +54,13 @@ service cloud.firestore {
         request.resource.data.role in ['petOwner', 'serviceProvider'] &&
         (isAdmin() || request.resource.data.get('isVerified', false) == false) &&
         (isAdmin() || request.resource.data.get('isMock', false) == false) &&
-        (isAdmin() || !request.resource.data.keys().hasAny(privateUserFields()));
+        (isAdmin() || !request.resource.data.keys().hasAny(privateUserFields())) &&
+        // accountDeletion is written only by deleteAccount (Admin SDK).
+        !request.resource.data.keys().hasAny(['accountDeletion']) &&
+        // A deleted account can't be brought back: an ID token issued before
+        // the deletion stays valid for up to an hour, and must not recreate
+        // the public profile in that window.
+        !exists(/databases/$(database)/documents/account_deletions/$(userId));
       // Rating aggregates (ratingAverage/reviewCount) are written exclusively by the
       // onReviewWrite Cloud Function (Admin SDK bypasses these rules) — no client
       // branch allows writing those fields, so a review can't be forged by any
@@ -67,7 +73,7 @@ service cloud.firestore {
       allow update: if request.auth != null &&
         (request.auth.uid == userId || isAdmin()) &&
         !request.resource.data.diff(resource.data).affectedKeys()
-          .hasAny(['role', 'userType', 'ratingAverage', 'reviewCount']) &&
+          .hasAny(['role', 'userType', 'ratingAverage', 'reviewCount', 'accountDeletion']) &&
         (isAdmin() ||
          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isVerified']) ||
          request.resource.data.isVerified == false) &&
@@ -94,7 +100,15 @@ service cloud.firestore {
             'termsVersion', 'termsAcceptedAt', 'privacyVersion', 'privacyAcceptedAt',
             'createdAt', 'updatedAt']) &&
           (!('email' in request.resource.data) || request.resource.data.email == request.auth.token.email);
-        allow delete: if false;
+        // Admin demo seeding: the same public/private split for demo users
+        // (isMock profiles have no Auth account, so nobody else can write
+        // them). getAfter: the profile may be created in the same batch.
+        allow create, update: if isAdmin() && docId == 'account' &&
+          getAfter(/databases/$(database)/documents/users/$(userId)) != null &&
+          getAfter(/databases/$(database)/documents/users/$(userId)).data.get('isMock', false) == true;
+        // Demo cleanup deletes it before the profile (get(): state before the write).
+        allow delete: if isAdmin() &&
+          get(/databases/$(database)/documents/users/$(userId)).data.get('isMock', false) == true;
       }
 
       match /pets/{petId} {

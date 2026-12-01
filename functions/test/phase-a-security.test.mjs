@@ -206,6 +206,34 @@ await check('[C] account deletion job records are server-only', async () => {
   await assertFails(getDoc(doc(dbAs('newu', 'newu@x.test'), 'account_deletions/newu')));
   await assertFails(setDoc(doc(dbAs('newu', 'newu@x.test'), 'account_deletions/newu'), { status: 'completed' }));
 });
+await check('[C] the accountDeletion marker is server-only (create, update, even admins)', async () => {
+  await assertFails(setDoc(doc(dbAs('newu3', 'newu3@x.test'), 'users/newu3'), {
+    uid: 'newu3', name: 'N', role: 'petOwner', accountDeletion: 'pending' }));
+  await assertFails(updateDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu'), { accountDeletion: 'pending' }));
+  await assertFails(updateDoc(doc(db('admin1'), 'users/newu'), { accountDeletion: 'pending' }));
+});
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'account_deletions/goneUser'), { status: 'completed' });
+});
+await check('[C] a deleted account cannot recreate its profile with a still-valid token', async () => {
+  await assertFails(setDoc(doc(dbAs('goneUser', 'g@x.test'), 'users/goneUser'), {
+    uid: 'goneUser', name: 'Back', role: 'petOwner', isVerified: false }));
+});
+await check('[C] admin demo seeding: profile + private doc of a demo (isMock) user in one batch', async () => {
+  const adb = db('admin1');
+  const b = writeBatch(adb);
+  b.set(doc(adb, 'users/seed_owner_x'), { uid: 'seed_owner_x', name: 'Demo', role: 'petOwner', isMock: true });
+  b.set(doc(adb, 'users/seed_owner_x/private/account'), { email: 'owner@demo.petpal.com', phone: '050' });
+  await assertSucceeds(b.commit());
+});
+await check('[C] admins cannot write a REAL user\'s private doc, and the demo path is admin-only', async () => {
+  await assertFails(setDoc(doc(db('admin1'), 'users/newu/private/account'), { phone: '999' }, { merge: true }));
+  await assertFails(setDoc(doc(db('mallory'), 'users/seed_owner_x/private/account'), { phone: '1' }, { merge: true }));
+});
+await check('[C] demo cleanup: admin deletes a demo user\'s private doc; not a real user\'s', async () => {
+  await assertSucceeds(deleteDoc(doc(db('admin1'), 'users/seed_owner_x/private/account')));
+  await assertFails(deleteDoc(doc(db('admin1'), 'users/newu/private/account')));
+});
 await check('[C] verification requests store Storage paths (PRIV-2)', async () => {
   await assertSucceeds(setDoc(doc(db('provP'), 'verification_requests/vp1'), {
     userId: 'provP', userName: 'P', status: 'pending', idPhotoPath: 'id_photos/provP',
