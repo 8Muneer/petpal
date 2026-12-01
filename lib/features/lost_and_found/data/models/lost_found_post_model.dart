@@ -91,6 +91,7 @@ class LostFoundPostModel extends LostFoundPost {
     super.gender,
     super.status,
     super.matchingStatus,
+    super.matchingLeaseExpiresAt,
     super.createdAt,
     super.matches,
     super.latitude,
@@ -110,6 +111,15 @@ class LostFoundPostModel extends LostFoundPost {
         break;
       case 'done':
         matchingStatus = MatchingStatus.done;
+        break;
+      case 'limited':
+        matchingStatus = MatchingStatus.limited;
+        break;
+      case 'unavailable':
+        matchingStatus = MatchingStatus.unavailable;
+        break;
+      case 'failed':
+        matchingStatus = MatchingStatus.failed;
         break;
       default:
         matchingStatus = MatchingStatus.pending;
@@ -136,6 +146,8 @@ class LostFoundPostModel extends LostFoundPost {
           ? LostFoundStatus.resolved
           : LostFoundStatus.active,
       matchingStatus: matchingStatus,
+      matchingLeaseExpiresAt:
+          (data['matchingLeaseExpiresAt'] as Timestamp?)?.toDate(),
       createdAt: (data['createdAt'] as Timestamp?)?.toDate(),
       matches: matchesList,
       latitude: (data['latitude'] as num?)?.toDouble(),

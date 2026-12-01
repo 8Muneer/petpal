@@ -3,6 +3,14 @@ const admin = require('firebase-admin');
 
 admin.initializeApp();
 
+const protections = require('./protections');
+const gemini = require('./gemini');
+const images = require('./images');
+const crypto = require('crypto');
+
+/** runWith options for every function that calls Gemini: key from Secret Manager, bounded scale. */
+const AI_RUNTIME = { secrets: [protections.GEMINI_SECRET], memory: '512MB' };
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Lost & Found — constants
 // ─────────────────────────────────────────────────────────────────────────────
@@ -22,11 +30,24 @@ const GEMINI_CANDIDATE_LIMIT = 8;
 /** Max Gemini calls running at the same time. */
 const MAX_CONCURRENT = 3;
 
-/** Max retry attempts per Gemini call on 429 / 5xx. */
-const MAX_RETRIES = 3;
-
 /** Free-tier text embedding model used for semantic candidate ranking. */
 const EMBEDDING_MODEL = 'gemini-embedding-001';
+
+/**
+ * Vision/text model for matching and report triage. Google routes
+ * gemini-2.5-flash to gemini-3.5-flash-lite from 2026-12-01; switching the id
+ * explicitly is a separate, tested change (see the Phase B review).
+ */
+const GEMINI_MODEL = 'gemini-2.5-flash';
+const GEMINI_GENERATE_URL =
+  `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+
+/**
+ * Output caps (thinking tokens count toward them) so no single response can
+ * run up an unbounded bill. Far above what the JSON answers need.
+ */
+const MATCH_MAX_OUTPUT_TOKENS = 4096;
+const TRIAGE_MAX_OUTPUT_TOKENS = 1024;
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Booking notifications (server-side, Blaze)
@@ -292,14 +313,20 @@ function bookingsConflict(a, b) {
 //  'accepted'/'awaitingConfirmation' count as busy — a mere 'pending' request
 //  isn't a commitment and shouldn't block other owners from requesting the slot.
 // ─────────────────────────────────────────────────────────────────────────────
-exports.checkProviderAvailability = functions.https.onCall(async (data, context) => {
+exports.checkProviderAvailability = functions
+  .runWith({ maxInstances: 20 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'checkProviderAvailability');
   const providerUid = data && data.providerUid;
-  if (!providerUid) {
+  if (!protections.isValidDocId(providerUid)) {
     throw new functions.https.HttpsError('invalid-argument', 'providerUid is required.');
   }
+  // Each call reads all of a provider's bookings — rate-limited so it can't
+  // be used to run up read costs.
+  await protections.consumeQuota(context.auth.uid, 'checkProviderAvailability');
 
   const millisToDate = (m) => typeof m === 'number' ? new Date(m) : null;
   const requested = {
@@ -392,17 +419,22 @@ exports.expireStaleBookings = functions.pubsub
 
 const PET_TYPE_HE = { dog: 'כלב', cat: 'חתול', other: 'אחר' };
 
-exports.acceptServiceApplication = functions.https.onCall(async (data, context) => {
+exports.acceptServiceApplication = functions
+  .runWith({ maxInstances: 20 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'acceptServiceApplication');
   const requestType = data && data.requestType;
   const requestId = data && data.requestId;
   const providerUid = data && data.providerUid;
-  if (!['walk', 'sitting'].includes(requestType) || !requestId || !providerUid) {
+  if (!['walk', 'sitting'].includes(requestType) ||
+      !protections.isValidDocId(requestId) || !protections.isValidDocId(providerUid)) {
     throw new functions.https.HttpsError(
       'invalid-argument', 'requestType, requestId and providerUid are required.');
   }
+  await protections.consumeQuota(context.auth.uid, 'acceptServiceApplication');
 
   const db = admin.firestore();
   const requestRef = db.collection(`${requestType}_requests`).doc(requestId);
@@ -738,92 +770,226 @@ async function deleteCollectionBatch(db, query, resolve) {
 //  rerunLostFoundMatching — Callable, lets the owner request a fresh run.
 //  compareLostFoundPair   — Callable, powers the manual AI Compare screen.
 //
-//  The Gemini key lives in Firebase secret GEMINI_KEY and is never shipped in
-//  the client binary.  Set it once:
-//    firebase functions:secrets:set GEMINI_KEY
+//  The Gemini key lives in Secret Manager (secret GEMINI_API_KEY, exposed only
+//  to the functions that declare it in AI_RUNTIME) and is never shipped in the
+//  client binary. Set it once:
+//    firebase functions:secrets:set GEMINI_API_KEY
+//
+//  Every AI path is rate-limited per user and against a global daily budget
+//  (functions/protections.js), and only ever downloads this project's own
+//  Lost & Found Storage images.
 // ─────────────────────────────────────────────────────────────────────────────
+
+// ── Matching run lifecycle ───────────────────────────────────────────────────
+//  A run owns a post's matching state through a lease. _startMatchingRun
+//  stamps a fresh matchingRunId and a lease expiry; only the run holding the
+//  current runId may write the final status or its own post's matches, so a
+//  stale or timed-out worker can never overwrite a newer run's results. A run
+//  killed by its timeout simply lets the lease lapse: the app then shows the
+//  post as interrupted and the owner can retry by hand. There are no automatic
+//  retries and no scheduled sweeps, so recovery can't create cost on its own.
+
+/** Longer than the 300 s function timeout, so a live run never looks interrupted. */
+const MATCHING_LEASE_MS = 6 * 60_000;
+/** Stop starting new Gemini calls after this, leaving room to save results. */
+const MATCHING_DEADLINE_MS = 200_000;
+/** Per-attempt timeouts (2 attempts max): every call fits its function timeout. */
+const MATCH_TIMEOUT_MS = 35_000;
+const EMBED_TIMEOUT_MS = 20_000;
+const TRIAGE_TIMEOUT_MS = 25_000;
+/** Hard per-run caps, independent of how many candidates exist. */
+const MAX_GENERATIONS_PER_RUN = GEMINI_CANDIDATE_LIMIT;
+const MAX_EMBEDDINGS_PER_RUN = FETCH_LIMIT + 1;
+
+function _postRef(postId) {
+  return admin.firestore().collection('lost_found_posts').doc(postId);
+}
+
+function _leaseActive(d, now = Date.now()) {
+  const lease = d && d.matchingLeaseExpiresAt;
+  return d && d.matchingStatus === 'searching' && lease && typeof lease.toMillis === 'function' &&
+    lease.toMillis() > now;
+}
+
+/** Claims the post for a new run; resolves to the runId, or null if another run holds an active lease. */
+async function _startMatchingRun(postId, { clearMatches = false } = {}) {
+  const ref = _postRef(postId);
+  const runId = crypto.randomUUID();
+  return admin.firestore().runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists || _leaseActive(snap.data())) return null;
+    const { FieldValue, Timestamp } = admin.firestore;
+    tx.update(ref, {
+      matchingStatus: 'searching',
+      matchingRunId: runId,
+      matchingStartedAt: FieldValue.serverTimestamp(),
+      matchingLeaseExpiresAt: Timestamp.fromMillis(Date.now() + MATCHING_LEASE_MS),
+      matchingError: FieldValue.delete(),
+      ...(clearMatches ? { matches: [] } : {}),
+    });
+    return runId;
+  });
+}
+
+/** Writes a run's final status, only if this run still owns the post. */
+async function _finishMatchingRun(postId, runId, status, errorKind = null) {
+  const ref = _postRef(postId);
+  return admin.firestore().runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists || snap.data().matchingRunId !== runId) return false;
+    const { FieldValue } = admin.firestore;
+    tx.update(ref, {
+      matchingStatus: status,
+      matchingLeaseExpiresAt: FieldValue.delete(),
+      matchingFinishedAt: FieldValue.serverTimestamp(),
+      matchingError: errorKind || FieldValue.delete(),
+    });
+    return true;
+  });
+}
+
+/** Sets a status when no run is in progress (limits, AI unavailable, no image). */
+async function _setIdleMatchingStatus(postId, status, errorKind = null) {
+  const ref = _postRef(postId);
+  await admin.firestore().runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists || _leaseActive(snap.data())) return;
+    const { FieldValue } = admin.firestore;
+    tx.update(ref, { matchingStatus: status, matchingError: errorKind || FieldValue.delete() });
+  });
+}
+
+/** Post status for an error from the key / breaker / kill-switch / quota checks, or null if unexpected. */
+function _preRunStatus(err) {
+  if (err.code === 'resource-exhausted') return { status: 'limited', kind: err.details?.reason || 'quota' };
+  if (err.code === 'failed-precondition' || err.code === 'unavailable') {
+    return { status: 'unavailable', kind: err.details?.kind || err.details?.reason || 'unavailable' };
+  }
+  return null;
+}
+
+/** Runs the pipeline under [runId] and records the outcome on the post. */
+async function _executeMatchingRun(postId, post, key, runId) {
+  try {
+    await _runMatchingPipeline(postId, post, key, runId);
+    await _finishMatchingRun(postId, runId, 'done');
+    return { status: 'done' };
+  } catch (err) {
+    if (err instanceof gemini.AiUnavailableError) {
+      await _finishMatchingRun(postId, runId, 'unavailable', err.kind);
+      return { status: 'unavailable', kind: err.kind };
+    }
+    const kind = err.kind || 'error';
+    console.error(`[LostFound] ${postId}: matching run failed (${kind}): ${protections.sanitize(err)}`);
+    await _finishMatchingRun(postId, runId, 'failed', kind);
+    return { status: 'failed', kind };
+  }
+}
 
 /** Auto-matching: fires whenever a new lost_found_post document is created. */
 exports.onLostFoundCreate = functions
-  .runWith({})
+  .runWith({ ...AI_RUNTIME, maxInstances: 10, timeoutSeconds: 300 })
   .firestore.document('lost_found_posts/{docId}')
   .onCreate(async (snap, context) => {
     const docId = context.params.docId;
     const post = snap.data() || {};
 
     if (post.isMock === true) return null;
-    if (!post.imageUrl) {
-      await _setMatchingStatus(docId, 'done');
+    if (!post.imageUrl || !protections.isAllowedImageUrl(post.imageUrl)) {
+      // No image, or not one of our own Storage uploads — nothing safe to match.
+      await _setIdleMatchingStatus(docId, 'done');
       return null;
     }
 
-    await _setMatchingStatus(docId, 'searching');
-
+    // Order matters for cost: the key and the circuit breaker are checked
+    // before anything is charged. Each reporter gets a few automatic runs per
+    // day ('limited' beyond that), and the claim is per post, so a redelivered
+    // event (triggers are at-least-once) is neither charged nor run twice.
+    // The post itself is already published either way.
+    let key;
     try {
-      await _runMatchingPipeline(docId, post, process.env.GEMINI_KEY);
-      await _setMatchingStatus(docId, 'done');
+      key = protections.geminiKey();
+      await protections.assertAiAvailable();
+      const { duplicate } = await protections.consumeQuota(
+        post.reporterUid, 'lostFoundAutoMatch', Date.now(), { idempotencyKey: `lostFoundAutoMatch__${docId}` });
+      if (duplicate) return null;
     } catch (err) {
-      console.error('[LostFound] onLostFoundCreate failed for', docId, err);
-      await _setMatchingStatus(docId, 'pending');
+      const pre = _preRunStatus(err);
+      if (!pre) throw err;
+      await _setIdleMatchingStatus(docId, pre.status, pre.kind);
+      return null;
     }
 
+    const runId = await _startMatchingRun(docId);
+    if (!runId) return null;
+    await _executeMatchingRun(docId, post, key, runId);
     return null;
   });
 
-/** Re-run callable: owner calls this to retry matching on an existing post. */
+/** Re-run callable: the owner retries matching on an existing post (also the recovery path). */
 exports.rerunLostFoundMatching = functions
-  .runWith({})
+  .runWith({ ...AI_RUNTIME, maxInstances: 5, timeoutSeconds: 300 })
   .https.onCall(async (data, context) => {
     if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
+    await protections.checkAppCheck(context, 'rerunLostFoundMatching');
 
     const postId = data && data.postId;
-    if (!postId) throw new functions.https.HttpsError('invalid-argument', 'postId is required.');
+    if (!protections.isValidDocId(postId)) {
+      throw new functions.https.HttpsError('invalid-argument', 'postId is required.');
+    }
 
-    const db = admin.firestore();
-    const snap = await db.collection('lost_found_posts').doc(postId).get();
+    const snap = await _postRef(postId).get();
     if (!snap.exists) throw new functions.https.HttpsError('not-found', 'Post not found.');
 
     const post = snap.data();
     if (post.reporterUid !== context.auth.uid) {
       throw new functions.https.HttpsError('permission-denied', 'Only the reporter can re-run matching.');
     }
-    if (!post.imageUrl) throw new functions.https.HttpsError('failed-precondition', 'Post has no image.');
-
-    // Clear stale matches from previous run
-    await db.collection('lost_found_posts').doc(postId).update({
-      matches: [],
-      matchingStatus: 'searching',
-    });
-
-    try {
-      await _runMatchingPipeline(postId, post, process.env.GEMINI_KEY);
-      await _setMatchingStatus(postId, 'done');
-    } catch (err) {
-      console.error('[LostFound] rerun failed for', postId, err);
-      await _setMatchingStatus(postId, 'pending');
-      throw new functions.https.HttpsError('internal', 'Matching failed, please try again.');
+    if (!post.imageUrl || !protections.isAllowedImageUrl(post.imageUrl)) {
+      throw new functions.https.HttpsError('failed-precondition', 'Post has no usable image.', { reason: 'image_unusable' });
     }
 
+    const key = protections.geminiKey();
+    await protections.assertAiAvailable();
+    // A live run is never duplicated; an expired lease (interrupted run) can be retried.
+    if (_leaseActive(post)) {
+      throw new functions.https.HttpsError(
+        'failed-precondition', 'Matching is already running for this post.', { reason: 'matching_in_progress' });
+    }
+    await protections.consumeQuota(context.auth.uid, 'rerunLostFoundMatching');
+
+    const runId = await _startMatchingRun(postId, { clearMatches: true });
+    if (!runId) {
+      throw new functions.https.HttpsError(
+        'failed-precondition', 'Matching is already running for this post.', { reason: 'matching_in_progress' });
+    }
+
+    const outcome = await _executeMatchingRun(postId, post, key, runId);
+    if (outcome.status === 'unavailable') throw protections.aiUnavailableError(outcome.kind);
+    if (outcome.status === 'failed') {
+      throw new functions.https.HttpsError('internal', 'Matching failed, please try again.', { reason: outcome.kind });
+    }
     return { success: true };
   });
 
-/** Manual compare callable: powers the AI Compare screen for any two posts. */
+/**
+ * Manual compare callable: powers the AI Compare screen. The caller must be
+ * the reporter of at least one of the two posts — comparing your own report
+ * against a candidate is the feature; comparing two strangers' posts isn't,
+ * and would let anyone spend AI budget on arbitrary pairs.
+ */
 exports.compareLostFoundPair = functions
-  .runWith({})
+  .runWith({ ...AI_RUNTIME, maxInstances: 10, timeoutSeconds: 120 })
   .https.onCall(async (data, context) => {
     if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
+    await protections.checkAppCheck(context, 'compareLostFoundPair');
 
     const { postId1, postId2 } = data || {};
-    if (!postId1 || !postId2) {
+    if (!protections.isValidDocId(postId1) || !protections.isValidDocId(postId2) || postId1 === postId2) {
       throw new functions.https.HttpsError('invalid-argument', 'postId1 and postId2 are required.');
     }
 
-    const db = admin.firestore();
-    const [snap1, snap2] = await Promise.all([
-      db.collection('lost_found_posts').doc(postId1).get(),
-      db.collection('lost_found_posts').doc(postId2).get(),
-    ]);
-
+    const [snap1, snap2] = await Promise.all([_postRef(postId1).get(), _postRef(postId2).get()]);
     if (!snap1.exists || !snap2.exists) {
       throw new functions.https.HttpsError('not-found', 'One or both posts not found.');
     }
@@ -831,13 +997,39 @@ exports.compareLostFoundPair = functions
     const post1 = snap1.data();
     const post2 = snap2.data();
 
-    if (!post1.imageUrl || !post2.imageUrl) {
-      throw new functions.https.HttpsError('failed-precondition', 'Both posts must have images.');
+    const uid = context.auth.uid;
+    if (post1.reporterUid !== uid && post2.reporterUid !== uid) {
+      throw new functions.https.HttpsError(
+        'permission-denied', 'You can only compare against your own report.', { reason: 'not_owner' });
     }
 
-    const daysElapsed = _daysBetween(post1.createdAt, post2.createdAt);
-    const result = await _callGemini(post1.imageUrl, post2.imageUrl, process.env.GEMINI_KEY, daysElapsed);
-    if (!result) throw new functions.https.HttpsError('internal', 'Gemini comparison failed.');
+    if (!protections.isAllowedImageUrl(post1.imageUrl) || !protections.isAllowedImageUrl(post2.imageUrl)) {
+      throw new functions.https.HttpsError('failed-precondition', 'Both posts must have images.', { reason: 'image_unusable' });
+    }
+
+    const key = protections.geminiKey();
+    await protections.assertAiAvailable();
+
+    // Images are downloaded and normalized before anything is charged.
+    const [image1, image2] = await Promise.all([_fetchImage(post1.imageUrl), _fetchImage(post2.imageUrl)]);
+    if (!image1 || !image2) {
+      throw new functions.https.HttpsError(
+        'failed-precondition', 'An image could not be processed.', { reason: 'image_unusable' });
+    }
+
+    await protections.consumeQuota(uid, 'compareLostFoundPair');
+
+    let result;
+    try {
+      result = await _compareImages(image1, image2, key, _daysBetween(post1.createdAt, post2.createdAt));
+    } catch (err) {
+      if (err instanceof gemini.AiUnavailableError) throw protections.aiUnavailableError(err.kind);
+      throw new functions.https.HttpsError('internal', 'AI comparison failed.', { reason: 'ai_failed' });
+    }
+    if (!result) {
+      throw new functions.https.HttpsError(
+        'internal', 'The AI returned an invalid answer.', { reason: 'ai_invalid_response' });
+    }
 
     return {
       isMatch: result.confidence >= MATCH_THRESHOLD,
@@ -847,45 +1039,43 @@ exports.compareLostFoundPair = functions
     };
   });
 
-/** Updates matchingStatus on a lost_found_posts document. */
-async function _setMatchingStatus(docId, status) {
-  await admin.firestore().collection('lost_found_posts').doc(docId).update({ matchingStatus: status });
-}
-
 /**
- * Full matching pipeline:
- *  1. Fetch opposite-type candidates (Phase 2)
- *  2. Rank by text-embedding similarity & trim to top GEMINI_CANDIDATE_LIMIT (Phase 2)
- *  3. Call Gemini for each with concurrency cap (Phase 3)
- *  4. Write bidirectional matches sorted by confidence (Phase 4)
+ * Full matching pipeline, bounded per run by MATCHING_DEADLINE_MS,
+ * MAX_EMBEDDINGS_PER_RUN and MAX_GENERATIONS_PER_RUN:
+ *  1. Fetch opposite-type candidates
+ *  2. Rank by text-embedding similarity & trim to top GEMINI_CANDIDATE_LIMIT
+ *  3. Compare images with Gemini, with a concurrency cap
+ *  4. Write bidirectional matches sorted by confidence
+ * Throws AiUnavailableError if Gemini couldn't be used, so the post shows
+ * "AI unavailable" instead of a misleading "no matches".
  */
-async function _runMatchingPipeline(postId, post, geminiKey) {
+async function _runMatchingPipeline(postId, post, geminiKey, runId) {
   const db = admin.firestore();
+  const run = { deadline: Date.now() + MATCHING_DEADLINE_MS, embeddings: 0, generations: 0, images: new Map() };
 
-  // ── Phase 2: candidate retrieval ──────────────────────────────────────────
+  const own = await _fetchImage(post.imageUrl, run);
+  if (!own) throw Object.assign(new Error('own image could not be processed'), { kind: 'image_unusable' });
+
   const candidates = await _fetchCandidates(db, post);
-  console.log(`[LostFound] ${postId}: ${candidates.length} raw candidates`);
-
-  const ranked = await _rankCandidates(db, postId, post, candidates, geminiKey);
+  const ranked = await _rankCandidates(db, postId, post, candidates, geminiKey, run);
   const top = ranked.slice(0, GEMINI_CANDIDATE_LIMIT);
-  console.log(`[LostFound] ${postId}: ${top.length} candidates sent to Gemini`);
 
-  // ── Phase 3: Gemini calls with concurrency cap ────────────────────────────
-  const matchResults = await _compareAll(postId, post, top, geminiKey);
-  console.log(`[LostFound] ${postId}: ${matchResults.length} matches above threshold`);
+  const outcome = await _compareAll(post, own, top, geminiKey, run);
+  console.log(`[LostFound] ${postId}: ${candidates.length} candidates, ${top.length} ranked, ` +
+    `${outcome.attempted} compared, ${outcome.valid} answered, ${outcome.results.length} matches, ` +
+    `${run.embeddings} embeddings`);
 
-  // ── Phase 4: write bidirectional matches, sorted by confidence ────────────
-  if (matchResults.length > 0) {
-    matchResults.sort((a, b) => b.confidence - a.confidence);
-    await _writeMatches(db, postId, post, matchResults);
+  if (outcome.attempted > 0 && outcome.valid === 0) {
+    if (outcome.transientFailures > 0) throw new gemini.AiUnavailableError(outcome.lastKind);
+    throw Object.assign(new Error('no valid AI answers'), { kind: 'ai_invalid_response' });
+  }
+
+  if (outcome.results.length > 0) {
+    outcome.results.sort((a, b) => b.geminiResult.confidence - a.geminiResult.confidence);
+    await _writeMatches(db, postId, post, outcome.results, runId);
   }
 }
 
-/**
- * Fetches opposite-type, same-species, active posts within CANDIDATE_WINDOW_DAYS.
- * Sorted newest-first so .limit(FETCH_LIMIT) gives the most recent candidates
- * (fixes the B1 bug where the oldest 20 were being compared).
- */
 async function _fetchCandidates(db, post) {
   const oppositeType = post.type === 'lost' ? 'found' : 'lost';
   const cutoff = new Date();
@@ -905,37 +1095,28 @@ async function _fetchCandidates(db, post) {
 
 /**
  * Ranks candidates by semantic similarity of their text attributes (species,
- * breed, colour, size, gender, area, free-text description), using free-tier
- * text embeddings instead of exact string matching. This is the retrieval
- * step of the pipeline — it decides which candidates are worth an expensive
- * Gemini vision call, so catching semantically-close-but-not-identical
- * wording (synonyms, partial phrasing, different word order) here means
- * fewer true matches get filtered out before Gemini ever sees the photos.
- *
- * Embeddings are computed once per post and cached on the document
- * (`matchEmbedding` field) so re-runs and later comparisons don't re-pay the
- * embedding call. Falls back to the old 0-4 exact-attribute-overlap score
- * (scaled down) as a tiebreaker/fallback when an embedding can't be computed.
+ * breed, colour, size, gender, area, free-text description), using text
+ * embeddings instead of exact string matching, with the exact-attribute
+ * heuristic as a tiebreaker/fallback. Embeddings are cached on each post
+ * (`matchEmbedding`), and a run computes at most MAX_EMBEDDINGS_PER_RUN.
  */
-async function _rankCandidates(db, postId, post, candidates, geminiKey) {
-  const withImages = candidates.filter(c => c.imageUrl);
-  const postEmbedding = await _getOrComputeEmbedding(db, postId, post, geminiKey);
+async function _rankCandidates(db, postId, post, candidates, geminiKey, run) {
+  const usable = candidates
+    .filter(c => c.imageUrl && protections.isAllowedImageUrl(c.imageUrl))
+    .slice(0, FETCH_LIMIT);
+  const postEmbedding = await _getOrComputeEmbedding(db, postId, post, geminiKey, run);
 
-  const scored = await Promise.all(withImages.map(async c => {
+  const scored = await Promise.all(usable.map(async c => {
     const heuristic = _heuristicScore(post, c);
     let embeddingSim = 0;
     if (postEmbedding) {
-      const candidateEmbedding = await _getOrComputeEmbedding(db, c.id, c, geminiKey);
+      const candidateEmbedding = await _getOrComputeEmbedding(db, c.id, c, geminiKey, run);
       if (candidateEmbedding) embeddingSim = _cosineSimilarity(postEmbedding, candidateEmbedding);
     }
-    // Embedding similarity (0-1) is the primary signal; the exact-attribute
-    // heuristic (0-4) only nudges ranking as a tiebreaker.
     return { ...c, _score: embeddingSim, _heuristic: heuristic, _combined: embeddingSim + heuristic * 0.01 };
   }));
 
   scored.sort((a, b) => b._combined - a._combined);
-  console.log(`[LostFound] ${postId}: ranked candidates —`,
-    scored.map(c => `${c.id}(emb=${c._score.toFixed(3)},heur=${c._heuristic})`).join(', '));
   return scored;
 }
 
@@ -950,17 +1131,19 @@ function _heuristicScore(post, c) {
   return score;
 }
 
-/** Returns a post's cached embedding, computing and caching it if missing. */
-async function _getOrComputeEmbedding(db, docId, docData, geminiKey) {
+/** Returns a post's cached embedding, computing and caching it if missing (within the run's cap). */
+async function _getOrComputeEmbedding(db, docId, docData, geminiKey, run) {
   if (Array.isArray(docData.matchEmbedding) && docData.matchEmbedding.length > 0) {
     return docData.matchEmbedding;
   }
+  if (run.embeddings >= MAX_EMBEDDINGS_PER_RUN) return null;
+  run.embeddings++;
   const text = _buildEmbeddingText(docData);
   const embedding = await _getEmbedding(text, geminiKey);
   if (embedding) {
     await db.collection('lost_found_posts').doc(docId)
       .update({ matchEmbedding: embedding })
-      .catch(err => console.warn('[LostFound] failed to cache embedding for', docId, err));
+      .catch(err => console.warn(`[LostFound] failed to cache embedding for ${docId}: ${protections.sanitize(err)}`));
   }
   return embedding;
 }
@@ -972,33 +1155,24 @@ function _buildEmbeddingText(post) {
     .join(', ');
 }
 
-/** Calls the free-tier text-embedding-004 model. Returns the embedding vector, or null on failure. */
+/**
+ * Text embedding for ranking, or null. One attempt only — ranking falls back
+ * to the heuristic. Billing/config failures abort the run (no point paying
+ * for anything else); transient failures just return null.
+ */
 async function _getEmbedding(text, geminiKey) {
   if (!text || !text.trim()) return null;
-
-  const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:embedContent?key=${geminiKey}`;
-
   try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: `models/${EMBEDDING_MODEL}`,
-        content: { parts: [{ text }] },
-      }),
-      signal: AbortSignal.timeout(30_000),
-    });
-
-    if (!res.ok) {
-      console.error('[Embedding] API error', res.status, await res.text());
-      return null;
-    }
-
-    const decoded = await res.json();
-    return decoded?.embedding?.values ?? null;
+    const json = await gemini.geminiPost(
+      `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:embedContent`,
+      geminiKey,
+      { model: `models/${EMBEDDING_MODEL}`, content: { parts: [{ text }] } },
+      { label: 'embed', timeoutMs: EMBED_TIMEOUT_MS, attempts: 1 },
+    );
+    const values = json?.embedding?.values;
+    return Array.isArray(values) && values.length > 0 ? values : null;
   } catch (err) {
-    console.error('[Embedding] request failed:', err);
+    if (err instanceof gemini.AiUnavailableError && ['billing', 'config'].includes(err.kind)) throw err;
     return null;
   }
 }
@@ -1017,56 +1191,62 @@ function _cosineSimilarity(a, b) {
 }
 
 /**
- * Runs Gemini comparisons with MAX_CONCURRENT concurrency cap.
- * Returns only results that meet MATCH_THRESHOLD.
+ * Compares the post's image with each candidate, MAX_CONCURRENT at a time,
+ * stopping at the run deadline or MAX_GENERATIONS_PER_RUN. Billing/config
+ * failures abort the whole run; a transient failure or invalid answer only
+ * skips that candidate. Returns the matches above MATCH_THRESHOLD plus
+ * counts, so the caller can tell "no matches" from "AI didn't answer".
  */
-async function _compareAll(postId, post, candidates, geminiKey) {
-  const results = [];
+async function _compareAll(post, ownImage, candidates, geminiKey, run) {
+  const outcome = { results: [], attempted: 0, valid: 0, transientFailures: 0, lastKind: 'service' };
 
   for (let i = 0; i < candidates.length; i += MAX_CONCURRENT) {
-    const batch = candidates.slice(i, i + MAX_CONCURRENT);
-    const batchResults = await Promise.all(
-      batch.map(async candidate => {
-        const daysElapsed = _daysBetween(post.createdAt, candidate.createdAt);
-        const geminiResult = await _callGemini(post.imageUrl, candidate.imageUrl, geminiKey, daysElapsed);
-        if (!geminiResult) return null;
-        if (geminiResult.confidence < MATCH_THRESHOLD) return null;
-        return { candidate, geminiResult };
-      })
-    );
-    for (const r of batchResults) {
-      if (r) results.push(r);
+    if (Date.now() > run.deadline) {
+      console.warn('[LostFound] run deadline reached — saving the results so far');
+      break;
     }
+    const batch = candidates.slice(i, i + MAX_CONCURRENT);
+    await Promise.all(batch.map(async candidate => {
+      if (run.generations >= MAX_GENERATIONS_PER_RUN) return;
+      const image = await _fetchImage(candidate.imageUrl, run);
+      if (!image) return;
+      run.generations++;
+      outcome.attempted++;
+      try {
+        const result = await _compareImages(
+          ownImage, image, geminiKey, _daysBetween(post.createdAt, candidate.createdAt));
+        if (!result) return;
+        outcome.valid++;
+        if (result.confidence >= MATCH_THRESHOLD) outcome.results.push({ candidate, geminiResult: result });
+      } catch (err) {
+        if (err instanceof gemini.AiUnavailableError) {
+          if (['billing', 'config'].includes(err.kind)) throw err;
+          outcome.transientFailures++;
+          outcome.lastKind = err.kind;
+        }
+      }
+    }));
   }
-
-  return results;
+  return outcome;
 }
 
 /**
- * Calls Gemini 2.5 Flash with JSON mode + responseSchema.
- * Retries up to MAX_RETRIES times on 429 / 5xx with exponential backoff.
- * Returns null on total failure (candidate is silently skipped — caller decides).
+ * One Gemini image comparison (JSON mode + responseSchema). Resolves to a
+ * validated result, or null for an invalid/truncated answer; throws
+ * AiUnavailableError / AiRequestError from the HTTP layer.
  */
-async function _callGemini(imageUrl1, imageUrl2, geminiKey, daysElapsed) {
-  const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`;
-
-  const [bytes1, bytes2] = await Promise.all([
-    _downloadImageBase64(imageUrl1),
-    _downloadImageBase64(imageUrl2),
-  ]);
-  if (!bytes1 || !bytes2) return null;
-
-  const body = JSON.stringify({
+async function _compareImages(image1, image2, geminiKey, daysElapsed) {
+  const body = {
     contents: [{
       parts: [
         { text: _buildPrompt(daysElapsed) },
-        { inline_data: { mime_type: _mimeFromUrl(imageUrl1), data: bytes1 } },
-        { inline_data: { mime_type: _mimeFromUrl(imageUrl2), data: bytes2 } },
+        { inline_data: { mime_type: image1.mimeType, data: image1.data } },
+        { inline_data: { mime_type: image2.mimeType, data: image2.data } },
       ],
     }],
     generationConfig: {
       temperature: 0.1,
+      maxOutputTokens: MATCH_MAX_OUTPUT_TOKENS,
       responseMimeType: 'application/json',
       responseSchema: {
         type: 'OBJECT',
@@ -1090,48 +1270,11 @@ async function _callGemini(imageUrl1, imageUrl2, geminiKey, daysElapsed) {
         required: ['confidence', 'reason', 'comparisonTable'],
       },
     },
+  };
+  const json = await gemini.geminiPost(GEMINI_GENERATE_URL, geminiKey, body, {
+    label: 'match', timeoutMs: MATCH_TIMEOUT_MS,
   });
-
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body,
-        signal: AbortSignal.timeout(90_000),
-      });
-
-      if (res.status === 429 || res.status >= 500) {
-        const delay = Math.pow(2, attempt) * 1000;
-        console.warn(`[Gemini] ${res.status} on attempt ${attempt}, retrying in ${delay}ms`);
-        await _sleep(delay);
-        continue;
-      }
-
-      if (!res.ok) {
-        console.error('[Gemini] API error', res.status, await res.text());
-        return null;
-      }
-
-      const decoded = await res.json();
-      const text = decoded?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!text) return null;
-
-      const parsed = JSON.parse(text);
-      return {
-        confidence: parsed.confidence ?? 0,
-        reason: parsed.reason ?? '',
-        comparisonTable: parsed.comparisonTable ?? [],
-      };
-    } catch (err) {
-      if (attempt === MAX_RETRIES) {
-        console.error('[Gemini] All retries exhausted:', err);
-        return null;
-      }
-      await _sleep(Math.pow(2, attempt) * 1000);
-    }
-  }
-  return null;
+  return gemini.parseMatchResult(json);
 }
 
 /**
@@ -1185,7 +1328,7 @@ Compare these 6 categories in the comparisonTable, in this order:
  * The reporter perspective is swapped for the candidate's document
  * (pet1Value ↔ pet2Value) so each post sees itself as "pet 1".
  */
-async function _writeMatches(db, postId, post, matchResults) {
+async function _writeMatches(db, postId, post, matchResults, runId) {
   for (const { candidate, geminiResult } of matchResults) {
     const matchForPost = {
       postId: candidate.id,
@@ -1212,7 +1355,8 @@ async function _writeMatches(db, postId, post, matchResults) {
     };
 
     await Promise.all([
-      _addMatchDeduped(db, postId, matchForPost),
+      // The post's own list is written only while this run still owns it.
+      _addMatchDeduped(db, postId, matchForPost, runId),
       _addMatchDeduped(db, candidate.id, matchForCandidate),
     ]);
 
@@ -1222,13 +1366,15 @@ async function _writeMatches(db, postId, post, matchResults) {
 
 /**
  * Adds a match entry to a post's matches array, deduplicating by postId.
- * Uses a Firestore transaction — same pattern as the original client-side addMatch.
+ * With [runId], the write is skipped unless that run still owns the post, so
+ * a stale worker can't add results to a newer run's list.
  */
-async function _addMatchDeduped(db, targetPostId, matchData) {
+async function _addMatchDeduped(db, targetPostId, matchData, runId = null) {
   const docRef = db.collection('lost_found_posts').doc(targetPostId);
   await db.runTransaction(async tx => {
     const snap = await tx.get(docRef);
     if (!snap.exists) return;
+    if (runId && snap.data().matchingRunId !== runId) return;
     const existing = snap.data().matches || [];
     const filtered = existing.filter(m => m.postId !== matchData.postId);
     filtered.push(matchData);
@@ -1245,33 +1391,52 @@ function _daysBetween(ts1, ts2) {
   return Math.round(Math.abs(d2.getTime() - d1.getTime()) / 86_400_000);
 }
 
-/** Downloads an image and returns it as a base64 string, or null on failure. */
-async function _downloadImageBase64(url) {
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-    if (!res.ok) {
-      console.warn('[LostFound] Image download failed', res.status, url);
-      return null;
-    }
-    const buffer = await res.arrayBuffer();
-    return Buffer.from(buffer).toString('base64');
-  } catch (err) {
-    console.warn('[LostFound] Image download error:', err.message, url);
+/** Same 10 MB cap storage.rules puts on uploads. */
+/**
+ * Downloads one of our own Lost & Found Storage images and normalizes it for
+ * Gemini (functions/images.js): resolves to `{ data, mimeType, width, height }`
+ * or null. Candidates' imageUrl fields are client-written too, so the
+ * allowlist is checked here for every download, not only at the callables.
+ * Redirects are refused so an allowed URL can't bounce the request elsewhere;
+ * the Content-Type header is only a first gate — the actual bytes are decoded
+ * and validated. With a [run], each URL is fetched and processed once per run.
+ */
+function _fetchImage(url, run = null) {
+  if (run && run.images.has(url)) return run.images.get(url);
+  const pending = _downloadAndNormalize(url);
+  if (run) run.images.set(url, pending);
+  return pending;
+}
+
+async function _downloadAndNormalize(url) {
+  if (!protections.isAllowedImageUrl(url)) {
+    console.warn('[LostFound] Refused to download a non-Storage image URL');
     return null;
   }
-}
-
-/** Infers MIME type from a URL. Falls back to image/jpeg (covers Firebase Storage URLs). */
-function _mimeFromUrl(url) {
-  const path = url.split('?')[0].toLowerCase();
-  if (path.endsWith('.png'))  return 'image/png';
-  if (path.endsWith('.webp')) return 'image/webp';
-  if (path.endsWith('.gif'))  return 'image/gif';
-  return 'image/jpeg';
-}
-
-function _sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+  const maxBytes = images.IMAGE_LIMITS.maxInputBytes;
+  try {
+    const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) {
+      console.warn('[LostFound] Image download failed', res.status);
+      return null;
+    }
+    const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      console.warn('[LostFound] Refused non-image content type', protections.sanitize(contentType, 40));
+      return null;
+    }
+    if (Number(res.headers.get('content-length') || 0) > maxBytes) return null;
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length > maxBytes) return null;
+    return await images.normalizeImage(buffer);
+  } catch (err) {
+    if (err instanceof images.ImageRejectedError) {
+      console.warn('[LostFound] Image rejected:', err.reason);
+    } else {
+      console.warn('[LostFound] Image download error:', protections.sanitize(err));
+    }
+    return null;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1286,10 +1451,13 @@ function _sleep(ms) {
 
 const TRIAGE_ACTIONS = ['delete', 'dismiss', 'escalate'];
 
-exports.triageReport = functions.https.onCall(async (data, context) => {
+exports.triageReport = functions
+  .runWith({ ...AI_RUNTIME, maxInstances: 5, timeoutSeconds: 60 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'triageReport');
 
   // Admin-only — mirrors the moderation queue's own access control.
   const callerSnap = await admin.firestore()
@@ -1302,16 +1470,14 @@ exports.triageReport = functions.https.onCall(async (data, context) => {
   const type = (data && data.type) ? String(data.type) : '';
   const reason = (data && data.reason) ? String(data.reason) : '';
   const content = (data && data.content) ? String(data.content) : '';
-  if (!type || !reason) {
+  if (!type || !reason || type.length > 32 || reason.length > 500 || content.length > 10_000) {
     throw new functions.https.HttpsError(
       'invalid-argument', 'type and reason are required.');
   }
 
-  const geminiKey = process.env.GEMINI_KEY;
-  if (!geminiKey) {
-    throw new functions.https.HttpsError(
-      'failed-precondition', 'GEMINI_KEY is not configured.');
-  }
+  const geminiKey = protections.geminiKey();
+  await protections.assertAiAvailable();
+  await protections.consumeQuota(context.auth.uid, 'triageReport');
 
   const hasContent = content.trim().length > 0;
   // Cap content length to keep the request small and cheap.
@@ -1341,35 +1507,20 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
 החזר אך ורק JSON, ללא markdown וללא טקסט נוסף:
 {"severity": 3, "category": "ספאם", "action": "dismiss", "rationale": "משפט קצר בעברית"}`;
 
-  const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`;
-  const body = JSON.stringify({
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: { temperature: 0.2 },
-  });
-
-  let res;
+  let decoded;
   try {
-    res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-      signal: AbortSignal.timeout(30_000),
-    });
+    decoded = await gemini.geminiPost(GEMINI_GENERATE_URL, geminiKey, {
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { temperature: 0.2, maxOutputTokens: TRIAGE_MAX_OUTPUT_TOKENS },
+    }, { label: 'triage', timeoutMs: TRIAGE_TIMEOUT_MS });
   } catch (err) {
-    console.error('[Triage] Gemini request failed:', err.message);
-    throw new functions.https.HttpsError('internal', 'Triage request failed.');
+    if (err instanceof gemini.AiUnavailableError) throw protections.aiUnavailableError(err.kind);
+    throw new functions.https.HttpsError('internal', 'Triage request failed.', { reason: 'ai_failed' });
   }
 
-  if (!res.ok) {
-    console.error('[Triage] Gemini API error', res.status, await res.text());
-    throw new functions.https.HttpsError('internal', 'Triage request failed.');
-  }
-
-  const decoded = await res.json();
-  let text = decoded?.candidates?.[0]?.content?.parts?.[0]?.text;
+  let text = gemini.responseText(decoded);
   if (!text) {
-    throw new functions.https.HttpsError('internal', 'Empty triage response.');
+    throw new functions.https.HttpsError('internal', 'Empty triage response.', { reason: 'ai_invalid_response' });
   }
 
   // Strip markdown fences if present.
@@ -1382,8 +1533,9 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
   try {
     parsed = JSON.parse(text);
   } catch (err) {
-    console.error('[Triage] Unparseable triage JSON:', text);
-    throw new functions.https.HttpsError('internal', 'Unparseable triage response.');
+    // The text can quote reported user content — log its size, not the text.
+    console.error('[Triage] Unparseable triage JSON, length', text.length);
+    throw new functions.https.HttpsError('internal', 'Unparseable triage response.', { reason: 'ai_invalid_response' });
   }
 
   const severity = Math.min(5, Math.max(1, parseInt(parsed.severity, 10) || 3));
@@ -1411,10 +1563,14 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
 
 const ASSIGNABLE_ROLES = ['petOwner', 'serviceProvider', 'admin'];
 
-exports.setUserRole = functions.https.onCall(async (data, context) => {
+exports.setUserRole = functions
+  .runWith({ maxInstances: 5 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'setUserRole');
+  await protections.consumeQuota(context.auth.uid, 'setUserRole');
 
   const targetUid = data && data.targetUid;
   const newRole = data && data.newRole;
@@ -1512,10 +1668,14 @@ exports.setUserRole = functions.https.onCall(async (data, context) => {
 //  directory to display.
 // ─────────────────────────────────────────────────────────────────────────────
 
-exports.seedMockAdmins = functions.https.onCall(async (data, context) => {
+exports.seedMockAdmins = functions
+  .runWith({ maxInstances: 2 })
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
   }
+  await protections.checkAppCheck(context, 'seedMockAdmins');
+  await protections.consumeQuota(context.auth.uid, 'seedMockAdmins');
 
   // Admin-only, like the seeding UI that calls it. Without this, any signed-in
   // user could write role:'admin' docs with arbitrary content.

@@ -1,4 +1,5 @@
-﻿import 'package:firebase_messaging/firebase_messaging.dart';
+﻿import 'package:firebase_app_check/firebase_app_check.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show SystemChrome, SystemUiMode, SystemUiOverlayStyle, rootBundle;
@@ -29,6 +30,7 @@ Future<void> main() async {
   await Firebase.initializeApp(
     options: DefaultFirebaseOptions.currentPlatform,
   );
+  await _activateAppCheck();
   FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
 
   // Edge-to-edge: the app draws behind the system nav bar and the bar
@@ -47,4 +49,28 @@ Future<void> main() async {
       child: PetPalApp(),
     ),
   );
+}
+
+/// Attaches an App Check token to Firebase requests so the backend can tell
+/// the real app from scripts using the public API key. Store builds use Play
+/// Integrity / App Attest. Debug builds, and sideloaded tester builds built
+/// with `--dart-define=APP_CHECK_DEBUG=true`, use the debug provider, whose
+/// token must be registered in the Firebase console before enforcement.
+///
+/// Never fatal: if activation fails the app still runs, and the backend
+/// (App Check in monitor mode) just records the request as unverified.
+Future<void> _activateAppCheck() async {
+  const forceDebug = bool.fromEnvironment('APP_CHECK_DEBUG');
+  const useDebug = !kReleaseMode || forceDebug;
+  try {
+    await FirebaseAppCheck.instance.activate(
+      androidProvider:
+          useDebug ? AndroidProvider.debug : AndroidProvider.playIntegrity,
+      appleProvider: useDebug
+          ? AppleProvider.debug
+          : AppleProvider.appAttestWithDeviceCheckFallback,
+    );
+  } catch (e) {
+    debugPrint('[AppCheck] activation failed: $e');
+  }
 }

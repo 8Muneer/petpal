@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:petpal/core/theme/app_theme.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/features/lost_and_found/domain/entities/lost_found_post.dart';
 
 /// Local result type — replaces the removed client-side GeminiMatchResult.
@@ -43,6 +44,7 @@ class _AiCompareScreenState extends ConsumerState<AiCompareScreen>
     with TickerProviderStateMixin {
   _CompareState _state = _CompareState.idle;
   _MatchResult? _result;
+  String? _errorMessage;
   late AnimationController _pulseController;
   late AnimationController _resultController;
   late Animation<double> _confidenceAnim;
@@ -96,6 +98,7 @@ class _AiCompareScreenState extends ConsumerState<AiCompareScreen>
     setState(() {
       _state = _CompareState.loading;
       _result = null;
+      _errorMessage = null;
     });
 
     try {
@@ -129,10 +132,14 @@ class _AiCompareScreenState extends ConsumerState<AiCompareScreen>
         _state = _CompareState.result;
       });
       _resultController.forward(from: 0);
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
       // _result stays null → _buildResultState shows _buildErrorState
-      setState(() => _state = _CompareState.result);
+      setState(() {
+        _errorMessage = callableErrorMessage(e,
+            fallback: 'לא ניתן היה להשוות את התמונות. נסה שוב.');
+        _state = _CompareState.result;
+      });
     }
   }
 
@@ -607,10 +614,10 @@ class _AiCompareScreenState extends ConsumerState<AiCompareScreen>
             style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
           ),
           const SizedBox(height: 8),
-          const Text(
-            'לא ניתן היה להשוות את התמונות. נסה שוב.',
+          Text(
+            _errorMessage ?? 'לא ניתן היה להשוות את התמונות. נסה שוב.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: AppColors.textMuted),
+            style: const TextStyle(color: AppColors.textMuted),
           ),
           const SizedBox(height: 16),
           TextButton(

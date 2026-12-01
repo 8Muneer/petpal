@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:petpal/core/theme/app_theme.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/core/widgets/app_avatar.dart';
 import 'package:petpal/core/widgets/inline_error_retry.dart';
 import 'package:petpal/features/applications/domain/entities/service_application.dart';
@@ -139,8 +140,8 @@ class _ApplicationCardState extends ConsumerState<_ApplicationCard> {
             providerUid: a.providerUid,
           );
       _snack('ההצעה אושרה ונוצרה הזמנה', success: true);
-    } catch (_) {
-      _snack('שגיאה באישור ההצעה, נסה שוב');
+    } catch (e) {
+      _snack(callableErrorMessage(e, fallback: 'שגיאה באישור ההצעה, נסה שוב'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
