@@ -1,6 +1,7 @@
 ﻿import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:petpal/core/legal/legal_documents.dart';
 
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/widgets/app_card.dart';
@@ -127,7 +128,7 @@ class _PrivacyScreenState extends ConsumerState<PrivacyScreen> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: Text(
-                              'בחר/י אילו פרטים יהיו גלויים למשתמשים אחרים בפרופיל שלך.',
+                              'הטלפון, האימייל והמיקום שבפרטי החשבון שלך שמורים בנפרד ואינם מוצגים למשתמשים אחרים. ההעדפות למטה נשמרות לשיתוף עתידי של פרטי קשר.',
                               style: TextStyle(
                                 fontWeight: FontWeight.w700,
                                 color:
@@ -179,6 +180,40 @@ class _PrivacyScreenState extends ConsumerState<PrivacyScreen> {
                             value: _showLocation ?? true,
                             onChanged: (v) =>
                                 setState(() => _showLocation = v),
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 14),
+
+                    // STORE-1: legal documents
+                    AppCard(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Column(
+                        children: [
+                          ListTile(
+                            leading: const Icon(Icons.policy_rounded,
+                                color: AppColors.primary),
+                            title: const Text('מדיניות פרטיות',
+                                style: TextStyle(fontWeight: FontWeight.w800)),
+                            trailing: const Icon(Icons.chevron_left_rounded),
+                            onTap: () =>
+                                context.push(LegalDocuments.privacyRoute),
+                          ),
+                          Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: AppColors.border.withValues(alpha: 0.7),
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.description_rounded,
+                                color: AppColors.primary),
+                            title: const Text('תנאי שימוש',
+                                style: TextStyle(fontWeight: FontWeight.w800)),
+                            trailing: const Icon(Icons.chevron_left_rounded),
+                            onTap: () =>
+                                context.push(LegalDocuments.termsRoute),
                           ),
                         ],
                       ),
