@@ -74,6 +74,8 @@ class LostFoundRemoteDatasource {
       MatchingStatus.searching => 'searching',
       MatchingStatus.done => 'done',
       MatchingStatus.limited => 'limited',
+      MatchingStatus.unavailable => 'unavailable',
+      MatchingStatus.failed => 'failed',
       MatchingStatus.pending => 'pending',
     };
     await _col.doc(postId).update({'matchingStatus': value});

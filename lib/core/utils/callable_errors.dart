@@ -13,6 +13,23 @@ String callableErrorMessage(
   final details = error.details;
   final reason = details is Map ? details['reason'] as String? : null;
 
+  // Reasons that mean the same thing whatever code carries them. AI
+  // unavailability arrives as 'unavailable', which without a reason would
+  // otherwise read as a network problem on the user's side.
+  switch (reason) {
+    case 'ai_unavailable':
+    case 'ai_not_configured':
+    case 'ai_disabled':
+      return 'שירות ה-AI אינו זמין כרגע. נסה/י שוב מאוחר יותר.';
+    case 'ai_invalid_response':
+    case 'ai_failed':
+      return 'ה-AI לא החזיר תשובה תקינה. נסה/י שוב.';
+    case 'matching_in_progress':
+      return 'חיפוש ה-AI כבר מתבצע עבור הדיווח הזה. המתן/י לסיומו.';
+    case 'image_unusable':
+      return 'לא ניתן לעבד את התמונה של אחד הדיווחים.';
+  }
+
   switch (error.code) {
     case 'resource-exhausted':
       return switch (reason) {
@@ -26,9 +43,6 @@ String callableErrorMessage(
       return switch (reason) {
         'app_check' =>
           'לא ניתן לאמת את האפליקציה. עדכן/י לגרסה האחרונה ונסה/י שוב.',
-        'ai_not_configured' ||
-        'ai_disabled' =>
-          'שירות ה-AI אינו זמין כרגע. נסה/י שוב מאוחר יותר.',
         _ => fallback,
       };
     case 'permission-denied':

@@ -4,9 +4,14 @@ enum LostFoundType { lost, found }
 
 enum LostFoundStatus { active, resolved }
 
-/// `limited`: the reporter used up today's automatic AI matching runs, so the
-/// post was saved without being sent to the AI (server-side quota).
-enum MatchingStatus { pending, searching, done, limited }
+/// Matching states written by the server (functions/index.js):
+/// * `limited` — the reporter used up today's automatic AI runs; the post is
+///   published but wasn't sent to the AI.
+/// * `unavailable` — the AI service couldn't be used (credits, configuration,
+///   outage); the post is published and can be retried later.
+/// * `failed` — the run ended with an unexpected error (e.g. the image
+///   couldn't be processed or the AI gave no valid answer).
+enum MatchingStatus { pending, searching, done, limited, unavailable, failed }
 
 class MatchFeature extends Equatable {
   final String featureName;
@@ -63,6 +68,9 @@ class LostFoundPost extends Equatable {
   final String? gender; // 'זכר' | 'נקבה'
   final LostFoundStatus status;
   final MatchingStatus matchingStatus;
+  /// When the server's current matching run stops counting as alive. A
+  /// `searching` post past this time was interrupted (e.g. a timeout).
+  final DateTime? matchingLeaseExpiresAt;
   final DateTime? createdAt;
   final List<LostFoundMatch> matches;
   final double? latitude;
@@ -85,6 +93,7 @@ class LostFoundPost extends Equatable {
     this.gender,
     this.status = LostFoundStatus.active,
     this.matchingStatus = MatchingStatus.pending,
+    this.matchingLeaseExpiresAt,
     this.createdAt,
     this.matches = const [],
     this.latitude,
@@ -92,5 +101,5 @@ class LostFoundPost extends Equatable {
   });
 
   @override
-  List<Object?> get props => [id, reporterUid, type, status, matchingStatus, imageUrl, size, gender, latitude, longitude];
+  List<Object?> get props => [id, reporterUid, type, status, matchingStatus, matchingLeaseExpiresAt, imageUrl, size, gender, latitude, longitude];
 }

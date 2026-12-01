@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +9,7 @@ import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/core/widgets/report_content_dialog.dart';
 import 'package:petpal/features/admin/domain/entities/report_model.dart';
 import 'package:petpal/features/lost_and_found/domain/entities/lost_found_post.dart';
+import 'package:petpal/features/lost_and_found/domain/matching_view.dart';
 import 'package:petpal/features/lost_and_found/presentation/providers/lost_found_provider.dart';
 
 class LostFoundPostDetailScreen extends ConsumerStatefulWidget {
@@ -23,7 +26,10 @@ class _LostFoundPostDetailScreenState
     with TickerProviderStateMixin {
   late AnimationController _matchCardController;
   bool _isRerunning = false;
-  bool _hasTriggeredResumption = false;
+  // Rebuilds the screen when the matching view changes on its own (a run's
+  // lease running out, a pending post becoming stalled) — no polling.
+  Timer? _viewTimer;
+  DateTime? _viewTimerAt;
 
   @override
   void initState() {
@@ -36,8 +42,19 @@ class _LostFoundPostDetailScreenState
 
   @override
   void dispose() {
+    _viewTimer?.cancel();
     _matchCardController.dispose();
     super.dispose();
+  }
+
+  void _scheduleViewRefresh(DateTime? at, DateTime now) {
+    if (at == _viewTimerAt) return;
+    _viewTimer?.cancel();
+    _viewTimerAt = at;
+    if (at == null) return;
+    _viewTimer = Timer(at.difference(now) + const Duration(seconds: 1), () {
+      if (mounted) setState(() {});
+    });
   }
 
   Future<void> _rerunMatching(LostFoundPost post) async {
@@ -68,20 +85,12 @@ class _LostFoundPostDetailScreenState
     final accent =
         isLost ? AppColors.error : AppColors.blueSlate;
     final isOwner = livePost.reporterUid == currentUserUid;
-    final isSearching = livePost.matchingStatus == MatchingStatus.searching;
-
-    // Trigger lazy resumption if matching status is pending and we haven't rerun yet.
-    // Only the reporter is allowed to rerun matching — the cloud function rejects
-    // everyone else, so skip this entirely for other viewers.
-    if (isOwner &&
-        livePost.matchingStatus == MatchingStatus.pending &&
-        !_hasTriggeredResumption &&
-        !_isRerunning) {
-      _hasTriggeredResumption = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _rerunMatching(livePost);
-      });
-    }
+    // Matching is never started from here automatically — only the server's
+    // trigger or an explicit owner retry runs it, so opening a post can't
+    // spend AI quota.
+    final now = DateTime.now();
+    final view = matchingViewFor(livePost, now);
+    _scheduleViewRefresh(nextMatchingViewChange(livePost, now), now);
 
     // Trigger match card animation when matches arrive
     if (livePost.matches.isNotEmpty) {
@@ -108,7 +117,7 @@ class _LostFoundPostDetailScreenState
                     if (livePost.description.isNotEmpty)
                       _buildDescription(livePost),
                     const SizedBox(height: 20),
-                    _buildAiSection(livePost, isSearching, isOwner),
+                    _buildAiSection(livePost, view, isOwner),
                     const SizedBox(height: 20),
                     if (isOwner && livePost.status == LostFoundStatus.active)
                       _buildResolveButton(livePost),
@@ -278,7 +287,9 @@ class _LostFoundPostDetailScreenState
     );
   }
 
-  Widget _buildAiSection(LostFoundPost post, bool isSearching, bool isOwner) {
+  Widget _buildAiSection(LostFoundPost post, MatchingView view, bool isOwner) {
+    final onRetry =
+        isOwner && ownerCanRetry(view) ? () => _rerunMatching(post) : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -311,7 +322,7 @@ class _LostFoundPostDetailScreenState
             ],
             const Spacer(),
             if (isOwner &&
-                !isSearching &&
+                view != MatchingView.searching &&
                 post.matchingStatus == MatchingStatus.done)
               _RerunButton(
                 isLoading: _isRerunning,
@@ -323,28 +334,64 @@ class _LostFoundPostDetailScreenState
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 400),
           switchInCurve: Curves.easeOut,
-          child: isSearching || _isRerunning
+          child: _isRerunning
               ? const _SearchingIndicator(key: ValueKey('searching'))
-              : post.matchingStatus == MatchingStatus.limited &&
-                      post.matches.isEmpty
-                  ? _LimitedState(
-                      key: const ValueKey('limited'),
-                      onRerun: isOwner ? () => _rerunMatching(post) : null,
-                    )
-              : post.matchingStatus == MatchingStatus.done &&
-                      post.matches.isEmpty
-                  ? _NoMatchesState(
+              : switch (view) {
+                  MatchingView.searching =>
+                    const _SearchingIndicator(key: ValueKey('searching')),
+                  MatchingView.matches => _MatchesList(
+                      key: ValueKey(post.matches.length),
+                      matches: post.matches,
+                      post: post,
+                    ),
+                  MatchingView.noMatches => _NoMatchesState(
                       key: const ValueKey('no-matches'),
                       post: post,
-                      onRerun: isOwner ? () => _rerunMatching(post) : null,
-                    )
-                  : post.matches.isEmpty
-                      ? const _PendingState(key: ValueKey('pending'))
-                      : _MatchesList(
-                          key: ValueKey(post.matches.length),
-                          matches: post.matches,
-                          post: post,
-                        ),
+                      onRerun: onRetry,
+                    ),
+                  MatchingView.waiting =>
+                    const _PendingState(key: ValueKey('pending')),
+                  MatchingView.stalled => _MatchingStatusCard(
+                      key: const ValueKey('stalled'),
+                      icon: Icons.hourglass_disabled_rounded,
+                      color: AppColors.smartBlue,
+                      title: 'החיפוש עדיין לא התחיל',
+                      subtitle: 'הדיווח פורסם ונראה לכולם. ניתן להפעיל את חיפוש ה-AI ידנית.',
+                      onRetry: onRetry,
+                    ),
+                  MatchingView.interrupted => _MatchingStatusCard(
+                      key: const ValueKey('interrupted'),
+                      icon: Icons.sync_problem_rounded,
+                      color: AppColors.warning,
+                      title: 'החיפוש נקטע',
+                      subtitle: 'חיפוש ה-AI הופסק לפני שהסתיים. ניתן להפעיל אותו שוב.',
+                      onRetry: onRetry,
+                    ),
+                  MatchingView.limited => _MatchingStatusCard(
+                      key: const ValueKey('limited'),
+                      icon: Icons.schedule_rounded,
+                      color: AppColors.warning,
+                      title: 'חיפוש ה-AI נדחה למחר',
+                      subtitle: 'הגעת למכסת החיפושים האוטומטיים להיום. הדיווח פורסם ונראה לכולם.',
+                      onRetry: onRetry,
+                    ),
+                  MatchingView.unavailable => _MatchingStatusCard(
+                      key: const ValueKey('unavailable'),
+                      icon: Icons.cloud_off_rounded,
+                      color: AppColors.warning,
+                      title: 'שירות ה-AI אינו זמין כרגע',
+                      subtitle: 'הדיווח פורסם ונראה לכולם. ניתן לנסות את חיפוש ה-AI שוב מאוחר יותר.',
+                      onRetry: onRetry,
+                    ),
+                  MatchingView.failed => _MatchingStatusCard(
+                      key: const ValueKey('failed'),
+                      icon: Icons.error_outline_rounded,
+                      color: AppColors.error,
+                      title: 'חיפוש ה-AI לא הושלם',
+                      subtitle: 'לא ניתן היה להשלים את החיפוש עבור הדיווח הזה. ניתן לנסות שוב.',
+                      onRetry: onRetry,
+                    ),
+                },
         ),
       ],
     );
@@ -593,12 +640,24 @@ class _PendingState extends StatelessWidget {
   }
 }
 
-/// The reporter used up today's automatic AI matching runs, so this post was
-/// saved but not searched. Never auto-retried (that would spend the separate
-/// re-run quota on every visit); the owner can retry by hand.
-class _LimitedState extends StatelessWidget {
-  final VoidCallback? onRerun;
-  const _LimitedState({super.key, this.onRerun});
+/// A matching state that needs explanation (limited, AI unavailable,
+/// interrupted, failed, stalled). Same look as the other AI-section cards;
+/// [onRetry] (owner only) starts a run by hand — nothing here retries
+/// automatically, so viewing a post never spends AI quota.
+class _MatchingStatusCard extends StatelessWidget {
+  final IconData icon;
+  final Color color;
+  final String title;
+  final String subtitle;
+  final VoidCallback? onRetry;
+  const _MatchingStatusCard({
+    super.key,
+    required this.icon,
+    required this.color,
+    required this.title,
+    required this.subtitle,
+    this.onRetry,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -606,31 +665,29 @@ class _LimitedState extends StatelessWidget {
       width: double.infinity,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: AppColors.warning.withValues(alpha: 0.08),
+        color: color.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppColors.warning.withValues(alpha: 0.3)),
+        border: Border.all(color: color.withValues(alpha: 0.3)),
       ),
       child: Row(
         children: [
-          const Icon(Icons.schedule_rounded, color: AppColors.warning, size: 20),
+          Icon(icon, color: color, size: 20),
           const SizedBox(width: 12),
-          const Expanded(
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('חיפוש ה-AI נדחה למחר',
+                Text(title,
                     style: TextStyle(
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.warning,
-                        fontSize: 14)),
-                SizedBox(height: 2),
-                Text('הגעת למכסת החיפושים האוטומטיים להיום. הדיווח פורסם ונראה לכולם.',
-                    style: TextStyle(fontSize: 12, color: AppColors.textMuted)),
+                        fontWeight: FontWeight.w800, color: color, fontSize: 14)),
+                const SizedBox(height: 2),
+                Text(subtitle,
+                    style: const TextStyle(fontSize: 12, color: AppColors.textMuted)),
               ],
             ),
           ),
-          if (onRerun != null)
-            TextButton(onPressed: onRerun, child: const Text('נסה/י שוב')),
+          if (onRetry != null)
+            TextButton(onPressed: onRetry, child: const Text('נסה/י שוב')),
         ],
       ),
     );
