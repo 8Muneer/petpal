@@ -377,10 +377,13 @@ class _SignupScreenState extends State<SignupScreen>
           await _usersRef.doc(uid).collection('private').doc('account').set({
             'email':             cred.user?.email ?? _emailCtrl.text.trim(),
             if (!_isPetOwner) 'phone': _phoneCtrl.text.trim(),
-            'termsVersion':      LegalDocuments.termsVersion,
-            'termsAcceptedAt':   FieldValue.serverTimestamp(),
-            'privacyVersion':    LegalDocuments.privacyVersion,
-            'privacyAcceptedAt': FieldValue.serverTimestamp(),
+            // Acceptance is recorded only for final (approved) texts.
+            if (LegalDocuments.isFinal) ...{
+              'termsVersion':      LegalDocuments.termsVersion,
+              'termsAcceptedAt':   FieldValue.serverTimestamp(),
+              'privacyVersion':    LegalDocuments.privacyVersion,
+              'privacyAcceptedAt': FieldValue.serverTimestamp(),
+            },
             'createdAt':         FieldValue.serverTimestamp(),
           }, SetOptions(merge: true));
         } catch (_) {}

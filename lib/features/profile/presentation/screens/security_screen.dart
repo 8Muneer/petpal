@@ -484,7 +484,7 @@ class _DeleteAccountDialogState extends State<_DeleteAccountDialog> {
               ),
               const SizedBox(height: 6),
               const Text(
-                '• הזמנות, שיחות וביקורות שכתבת יישארו אצל הצד השני, '
+                '• הזמנות, שיחות (כולל ההודעות ששלחת) וביקורות שכתבת יישארו אצל הצד השני, '
                 'אך שמך ותמונתך יוסרו מהן ויוצג "משתמש שנמחק".',
                 style: bodyStyle,
               ),

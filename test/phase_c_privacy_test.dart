@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:petpal/core/legal/legal_document_screen.dart';
 import 'package:petpal/core/legal/legal_documents.dart';
@@ -8,6 +11,7 @@ import 'package:petpal/core/legal/legal_markdown.dart';
 import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/features/profile/data/models/profile_model.dart';
 import 'package:petpal/features/profile/data/profile_fields.dart';
+import 'package:petpal/features/profile/presentation/screens/privacy_screen.dart';
 
 class _StringBundle extends CachingAssetBundle {
   _StringBundle(this.text);
@@ -100,6 +104,8 @@ void main() {
       expect(reauth, contains('סיסמה'));
       expect(lastAdmin, contains('מנהל'));
       expect(incomplete, contains('נסה/י שוב'));
+      final running = callableErrorMessage(err('failed-precondition', 'deletion_in_progress'));
+      expect({reauth, lastAdmin, incomplete, running}.length, 4);
     });
 
     test('quota refusal on deletion reads as a limit, not a crash', () {
@@ -161,6 +167,47 @@ void main() {
       expect(find.text('מדיניות פרטיות'), findsOneWidget);
       expect(find.textContaining('סעיף א'), findsOneWidget);
       expect(find.textContaining('פריט'), findsOneWidget);
+    });
+    testWidgets('drafts carry a visible "not in force" banner; final texts do not', (tester) async {
+      Future<void> show(bool isDraft) => tester.pumpWidget(MaterialApp(
+            home: LegalDocumentScreen(
+              title: 't',
+              assetPath: 'x',
+              isDraft: isDraft,
+              bundle: _StringBundle('# a'),
+            ),
+          ));
+      await show(true);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('טרם נכנס לתוקף'), findsOneWidget);
+      await show(false);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('טרם נכנס לתוקף'), findsNothing);
+    });
+
+    test('drafts are not final, so signup records no acceptance', () {
+      expect(LegalDocuments.isFinal, isFalse);
+    });
+
+    test('bundled drafts are marked, parse, and invent no age or jurisdiction', () {
+      for (final path in [LegalDocuments.privacyAsset, LegalDocuments.termsAsset]) {
+        final text = File(path).readAsStringSync();
+        expect(text, contains('טיוטה'), reason: path);
+        expect(text, contains('אינו בתוקף'), reason: path);
+        expect(text, isNot(contains('[[18]]')), reason: path);
+        expect(text, isNot(contains('הדין הישראלי')), reason: path);
+        expect(parseLegalMarkdown(text).length, greaterThan(10), reason: path);
+      }
+    });
+  });
+
+  group('SEC-1 privacy screen', () {
+    testWidgets('explains contact details are private; no ineffective switches', (tester) async {
+      await tester.pumpWidget(const ProviderScope(child: MaterialApp(home: PrivacyScreen())));
+      await tester.pumpAndSettle();
+      expect(find.byType(Switch), findsNothing);
+      expect(find.text('פרטי'), findsNWidgets(3));
+      expect(find.textContaining('אינם מוצגים למשתמשים אחרים'), findsOneWidget);
     });
   });
 }

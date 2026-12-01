@@ -33,6 +33,8 @@ String callableErrorMessage(
       return 'מטעמי אבטחה יש להזין שוב את הסיסמה לפני מחיקת החשבון.';
     case 'last_admin':
       return 'לא ניתן למחוק את החשבון של המנהל/ת האחרון/ה. יש למנות מנהל/ת נוסף/ת קודם.';
+    case 'deletion_in_progress':
+      return 'מחיקת החשבון כבר מתבצעת. המתן/י מספר דקות.';
     case 'deletion_incomplete':
       return 'מחיקת החשבון לא הושלמה. נסה/י שוב — המחיקה תמשיך מהמקום שבו נעצרה.';
   }
