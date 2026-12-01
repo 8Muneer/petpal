@@ -7,6 +7,7 @@ const protections = require('./protections');
 const gemini = require('./gemini');
 const images = require('./images');
 const crypto = require('crypto');
+const accounts = require('./accounts');
 
 /** runWith options for every function that calls Gemini: key from Secret Manager, bounded scale. */
 const AI_RUNTIME = { secrets: [protections.GEMINI_SECRET], memory: '512MB' };
@@ -637,8 +638,15 @@ exports.onMessageCreate = functions.firestore
     const recipientId = participants.find((uid) => uid !== msg.senderId);
     if (!recipientId) return null;
 
-    const recipientSnap = await db.collection('users').doc(recipientId).get();
-    const tokens = recipientSnap.data()?.fcmTokens || [];
+    // Push tokens live in the private account doc (SEC-1); during the
+    // migration window a legacy copy may still sit on the public profile.
+    const recipientRef = db.collection('users').doc(recipientId);
+    const accountRef = recipientRef.collection('private').doc('account');
+    const [profileSnap, accountSnap] = await db.getAll(recipientRef, accountRef);
+    const tokens = [...new Set([
+      ...(accountSnap.data()?.fcmTokens || []),
+      ...(profileSnap.data()?.fcmTokens || []),
+    ])];
     if (tokens.length === 0) return null;
 
     const senderName = msg.senderName || 'משתמש';
@@ -664,9 +672,9 @@ exports.onMessageCreate = functions.firestore
       }
     });
     if (deadTokens.length > 0) {
-      await db.collection('users').doc(recipientId).update({
-        fcmTokens: admin.firestore.FieldValue.arrayRemove(...deadTokens),
-      });
+      const prune = { fcmTokens: admin.firestore.FieldValue.arrayRemove(...deadTokens) };
+      if (accountSnap.exists) await accountRef.update(prune);
+      if (profileSnap.data()?.fcmTokens) await recipientRef.update(prune);
     }
     return null;
   });
@@ -1609,7 +1617,9 @@ exports.setUserRole = functions
     // they can't sign in and must not make the last real admin look redundant.
     if (prev === 'admin' && newRole !== 'admin') {
       const admins = await tx.get(db.collection('users').where('role', '==', 'admin'));
-      const realAdmins = admins.docs.filter((d) => d.data().isMock !== true).length;
+      // Admins whose account deletion is in progress no longer count.
+      const realAdmins = admins.docs
+        .filter((d) => d.data().isMock !== true && d.data().accountDeletion !== 'pending').length;
       if (realAdmins <= 1) {
         throw new functions.https.HttpsError(
           'failed-precondition',
@@ -1699,12 +1709,15 @@ exports.seedMockAdmins = functions
   const batch = db.batch();
   admins.forEach((profile, i) => {
     const uid = `seed_admin_${i}`;
-    batch.set(db.collection('users').doc(uid), {
-      uid,
-      name: profile.name || `Admin ${i}`,
+    // Public profile and private account details are separate docs (SEC-1).
+    batch.set(db.collection('users').doc(uid).collection('private').doc('account'), {
       email: `admin${i}@demo.petpal.com`,
       phone: profile.phone || null,
       location: profile.location || null,
+    });
+    batch.set(db.collection('users').doc(uid), {
+      uid,
+      name: profile.name || `Admin ${i}`,
       bio: profile.bio || null,
       role: 'admin',
       userType: 'admin',
@@ -1717,3 +1730,49 @@ exports.seedMockAdmins = functions
 
   return { success: true, count: admins.length };
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Account deletion (PRIV-1) — see functions/accounts.js
+//
+//  The app re-authenticates the user (password) and then calls this. The
+//  server checks the sign-in is recent (auth_time) rather than trusting the
+//  client, refuses to delete the last real admin, and deletes or anonymizes
+//  every piece of the account before deleting the Auth user last. Safe to
+//  call again if it fails part-way.
+// ─────────────────────────────────────────────────────────────────────────────
+
+exports.deleteAccount = functions
+  .runWith({ maxInstances: 5, timeoutSeconds: 540, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
+    await protections.checkAppCheck(context, 'deleteAccount');
+    await protections.consumeQuota(context.auth.uid, 'deleteAccount');
+
+    if (accounts.secondsSinceSignIn(context.auth.token) > accounts.REAUTH_WINDOW_SECONDS) {
+      throw new functions.https.HttpsError(
+        'failed-precondition', 'Please sign in again to delete your account.', { reason: 'reauth_required' });
+    }
+
+    try {
+      await accounts.deleteAccountForUser(context.auth.uid);
+    } catch (err) {
+      if (err.code === 'last_admin') {
+        throw new functions.https.HttpsError(
+          'failed-precondition', 'The last administrator cannot delete their account.', { reason: 'last_admin' });
+      }
+      console.error('[deleteAccount] failed:', protections.sanitize(err));
+      throw new functions.https.HttpsError(
+        'internal', 'Account deletion did not finish. Please try again.', { reason: 'deletion_incomplete' });
+    }
+    return { success: true };
+  });
+
+/** PRIV-2 retention: daily purge of decided verification images (see accounts.js). */
+exports.purgeVerificationDocuments = functions.pubsub
+  .schedule('every 24 hours')
+  .timeZone('Asia/Jerusalem')
+  .onRun(async () => {
+    const purged = await accounts.purgeVerificationDocuments();
+    console.log(`[purgeVerificationDocuments] purged ${purged} request(s)`);
+    return null;
+  });

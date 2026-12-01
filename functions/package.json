@@ -9,11 +9,12 @@
     "test:rules": "cd .. && firebase emulators:exec --only firestore,auth \"node functions/test/firestore-rules.test.mjs\"",
     "test:storage": "cd .. && firebase emulators:exec --only storage \"node functions/test/storage-rules.test.mjs\"",
     "test:functions": "cd .. && firebase emulators:exec --only firestore,auth \"node functions/test/cloud-functions.test.js\"",
-    "test": "npm run test:rules && npm run test:storage && npm run test:flow && npm run test:phasea && npm run test:functions && npm run test:phaseb && npm run test:phaseb-final",
+    "test": "npm run test:rules && npm run test:storage && npm run test:flow && npm run test:phasea && npm run test:functions && npm run test:phaseb && npm run test:phaseb-final && npm run test:phasec",
     "test:flow": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/verification-flow.test.mjs\"",
     "test:phasea": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-a-security.test.mjs\"",
     "test:phaseb": "cd .. && firebase emulators:exec --only firestore,auth \"node functions/test/phase-b-protections.test.js\"",
-    "test:phaseb-final": "cd .. && firebase emulators:exec --only firestore,auth \"node functions/test/phase-b-final.test.js\""
+    "test:phaseb-final": "cd .. && firebase emulators:exec --only firestore,auth \"node functions/test/phase-b-final.test.js\"",
+    "test:phasec": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-c.test.js\""
   },
   "engines": {
     "node": "22"
