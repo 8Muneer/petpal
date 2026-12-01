@@ -19,6 +19,7 @@
 //    usage_limits/{uid}__{day}  per-user counters, one doc per UTC day
 //    usage_limits/_global__{day} global Gemini units for that UTC day
 //    usage_limits/claim__{key}  one-time claims (e.g. one auto-match per post)
+//    system/ai_circuit          circuit breaker state, written only here
 //  All usage docs carry `expireAt` so a Firestore TTL policy can delete them.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -48,7 +49,7 @@ const LIMITS = {
  * can lower it (down to 0) or raise it, but never above the hard maximum,
  * without a redeploy.
  */
-const DEFAULT_GLOBAL_UNITS_PER_DAY = 500;
+const DEFAULT_GLOBAL_UNITS_PER_DAY = 100;
 const MAX_GLOBAL_UNITS_PER_DAY = 2000;
 
 /** Secret Manager secret holding the Gemini API key (never a plain env var). */
@@ -169,7 +170,7 @@ async function securityConfig() {
       aiDailyUnits: units,
     };
   } catch (err) {
-    console.error('[Security] could not read system/security:', err.message);
+    console.error('[Security] could not read system/security:', sanitize(err));
     cachedConfig = cachedConfig || DEFAULT_CONFIG;
   }
   cachedAt = Date.now();
@@ -194,6 +195,124 @@ async function checkAppCheck(context, fn) {
       { reason: 'app_check' }
     );
   }
+}
+
+// ── AI circuit breaker ─────────────────────────────────────────────────────
+//  When Gemini refuses because of billing (402) or configuration (401/403/404)
+//  — failures that won't fix themselves within seconds — further calls would
+//  only burn user quota and log noise. The breaker opens for a cooldown that
+//  doubles on each repeated failure (15 min → 2 h max); while open, AI calls
+//  are refused up front (no quota charged, no Gemini request). When the
+//  cooldown ends the next call is let through as a probe: success closes the
+//  breaker, failure re-opens it. Transient failures (429, 5xx, network) open
+//  it for 1 minute only after 3 in a row. AI features stay enabled
+//  throughout; nothing here is a manual switch.
+
+const CIRCUIT_CACHE_MS = 10_000;
+const PERSISTENT_COOLDOWN_MS = 15 * 60_000;
+const MAX_COOLDOWN_MS = 2 * 60 * 60_000;
+const TRANSIENT_COOLDOWN_MS = 60_000;
+const TRANSIENT_THRESHOLD = 3;
+const PERSISTENT_KINDS = ['billing', 'config'];
+
+let cachedCircuit = null;
+let circuitAt = 0;
+
+function circuitRef() {
+  return admin.firestore().collection('system').doc('ai_circuit');
+}
+
+async function readCircuit() {
+  if (cachedCircuit && Date.now() - circuitAt < CIRCUIT_CACHE_MS) return cachedCircuit;
+  try {
+    const d = (await circuitRef().get()).data() || {};
+    cachedCircuit = {
+      openUntil: Number(d.openUntil) || 0,
+      failures: Number(d.failures) || 0,
+      transient: Number(d.transient) || 0,
+      lastKind: typeof d.lastKind === 'string' ? d.lastKind : null,
+    };
+  } catch (err) {
+    // Unreadable state never blocks AI on its own; quotas still bound cost.
+    console.error('[AiCircuit] could not read state:', sanitize(err));
+    cachedCircuit = cachedCircuit || { openUntil: 0, failures: 0, transient: 0, lastKind: null };
+  }
+  circuitAt = Date.now();
+  return cachedCircuit;
+}
+
+function aiUnavailableError(kind) {
+  return new functions.https.HttpsError(
+    'unavailable', 'The AI service is temporarily unavailable.', { reason: 'ai_unavailable', kind: kind || 'unknown' });
+}
+
+/**
+ * The up-front AI check, done before any download or charge: throws
+ * `failed-precondition` (reason 'ai_disabled') while the operator kill switch
+ * is on, and `unavailable` (reason 'ai_unavailable') while the breaker is open.
+ */
+async function assertAiAvailable(now = Date.now()) {
+  if (!(await securityConfig()).aiEnabled) {
+    throw new functions.https.HttpsError(
+      'failed-precondition', 'The AI service is temporarily disabled.', { reason: 'ai_disabled' });
+  }
+  const c = await readCircuit();
+  if (c.openUntil > now) throw aiUnavailableError(c.lastKind);
+}
+
+/** Records a Gemini failure of [kind] and opens the breaker when warranted. */
+async function recordAiFailure(kind, now = Date.now()) {
+  const persistent = PERSISTENT_KINDS.includes(kind);
+  try {
+    await admin.firestore().runTransaction(async (tx) => {
+      const d = (await tx.get(circuitRef())).data() || {};
+      const update = { lastKind: kind, updatedAt: now };
+      if (persistent) {
+        const failures = (Number(d.failures) || 0) + 1;
+        update.failures = failures;
+        update.transient = 0;
+        update.openUntil = now + Math.min(PERSISTENT_COOLDOWN_MS * 2 ** (failures - 1), MAX_COOLDOWN_MS);
+      } else {
+        const transient = (Number(d.transient) || 0) + 1;
+        update.transient = transient;
+        if (transient >= TRANSIENT_THRESHOLD) update.openUntil = now + TRANSIENT_COOLDOWN_MS;
+      }
+      tx.set(circuitRef(), update, { merge: true });
+    });
+  } catch (err) {
+    console.error('[AiCircuit] could not record failure:', sanitize(err));
+  }
+  cachedCircuit = null; // re-read on the next check
+}
+
+/** Closes the breaker after a successful call (writes only if it was tripped). */
+async function recordAiSuccess() {
+  const c = await readCircuit();
+  if (!c.failures && !c.transient && !c.openUntil) return;
+  try {
+    await circuitRef().set({ openUntil: 0, failures: 0, transient: 0, lastKind: null, updatedAt: Date.now() }, { merge: true });
+  } catch (err) {
+    console.error('[AiCircuit] could not reset:', sanitize(err));
+  }
+  cachedCircuit = null;
+}
+
+/**
+ * Makes any error or string safe to log: API keys, bearer/JWT tokens and
+ * `key=` query values are redacted, and the text is truncated. Use for every
+ * log line that includes text from an exception or an external response.
+ */
+function sanitize(value, max = 200) {
+  let s;
+  if (typeof value === 'string') s = value;
+  else if (value && typeof value.message === 'string') s = value.message;
+  else s = String(value);
+  s = s
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted-key]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[redacted-token]')
+    .replace(/([?&](?:key|token|access_token)=)[^&\s]+/gi, '$1[redacted]');
+  return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
 /** The Gemini API key from Secret Manager, or a clear error if it isn't configured. */
@@ -253,6 +372,12 @@ module.exports = {
   geminiHeaders,
   isAllowedImageUrl,
   isValidDocId,
-  // Tests only: forget the cached system/security config.
-  _resetConfigCache: () => { cachedConfig = null; cachedAt = 0; },
+  assertAiAvailable,
+  recordAiFailure,
+  recordAiSuccess,
+  aiUnavailableError,
+  sanitize,
+  // Tests only: forget cached system/security config and breaker state.
+  _resetConfigCache: () => { cachedConfig = null; cachedAt = 0; cachedCircuit = null; circuitAt = 0; },
+  _expireConfigCache: () => { cachedAt = 0; },
 };

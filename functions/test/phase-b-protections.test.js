@@ -15,6 +15,10 @@ const test = require('firebase-functions-test')({ projectId: 'petpal-platform' }
 const myFunctions = require('../index.js');
 const protections = require('../protections.js');
 const admin = require('firebase-admin');
+const sharp = require('sharp');
+
+// A real JPEG: every image is decoded and normalized before it reaches Gemini.
+let JPEG;
 
 let pass = 0;
 let fail = 0;
@@ -54,7 +58,7 @@ global.fetch = async (url, opts = {}) => {
   }
   if (u.startsWith('https://firebasestorage.googleapis.com/')) {
     if (u.includes('not-an-image')) return new Response('<html>', { status: 200, headers: { 'content-type': 'text/html' } });
-    return new Response(new Uint8Array([0xff, 0xd8, 0xff]), { status: 200, headers: { 'content-length': '3', 'content-type': 'image/png' } });
+    return new Response(JPEG, { status: 200, headers: { 'content-length': String(JPEG.length), 'content-type': 'image/png' } });
   }
   throw new Error(`unexpected fetch to ${u}`);
 };
@@ -72,6 +76,8 @@ async function setMode(mode) {
 }
 
 async function main() {
+  JPEG = await sharp({ create: { width: 640, height: 480, channels: 3, background: { r: 200, g: 150, b: 100 } } })
+    .jpeg().toBuffer();
   const db = admin.firestore();
   process.env.GEMINI_API_KEY = 'test-secret-key';
   const compare = test.wrap(myFunctions.compareLostFoundPair);
@@ -299,13 +305,15 @@ async function main() {
     JSON.parse(calls.find((c) => c.url.includes(':generateContent')).body).generationConfig.maxOutputTokens === 1024);
 
   // R3: content type is verified and the real MIME type is sent.
-  report('the image MIME type sent to Gemini is the one Storage reports',
-    bodies.every((b) => b.contents[0].parts.slice(1).every((p) => p.inline_data.mime_type === 'image/png')));
+  report('every image sent to Gemini is the normalized JPEG (whatever the header said)',
+    bodies.every((b) => b.contents[0].parts.slice(1).every((p) => p.inline_data.mime_type === 'image/jpeg')));
   await db.collection('lost_found_posts').doc('htmlPost').set(post('jack', 'found', img('lost_found/jack/not-an-image')));
   calls = [];
+  const htmlBefore = await usage('alice', 'compareLostFoundPair');
   await expectError('a Storage object that is not an image is never sent to Gemini',
-    () => compare({ postId1: 'lostA', postId2: 'htmlPost' }, ctx('alice')), 'internal');
-  report('…(no generateContent call was made)', !calls.some((c) => c.url.includes(':generateContent')));
+    () => compare({ postId1: 'lostA', postId2: 'htmlPost' }, ctx('alice')), 'failed-precondition', 'image_unusable');
+  report('…(no generateContent call was made, no quota charged)',
+    !calls.some((c) => c.url.includes(':generateContent')) && await usage('alice', 'compareLostFoundPair') === htmlBefore);
 
   // R4: operator switches (system/security), no redeploy.
   await db.collection('system').doc('security').set({ appCheckMode: 'monitor', aiEnabled: false });
@@ -319,8 +327,8 @@ async function main() {
   const offData = post('kim', 'lost', img('lost_found/kim/k1'), { species: 'parrot' });
   await db.collection('lost_found_posts').doc('k1').set(offData);
   await autoMatch(test.firestore.makeDocumentSnapshot(offData, 'lost_found_posts/k1'), { params: { docId: 'k1' } });
-  report('AI kill switch: auto-matching leaves the post pending, uses no quota',
-    (await db.collection('lost_found_posts').doc('k1').get()).data().matchingStatus === 'pending' &&
+  report('AI kill switch: auto-matching marks the post AI-unavailable, uses no quota',
+    (await db.collection('lost_found_posts').doc('k1').get()).data().matchingStatus === 'unavailable' &&
     await usage('kim', 'lostFoundAutoMatch') === 0);
   await availability({ providerUid: 'prov9' }, ctx('booker9'));
   report('AI kill switch: non-AI callables keep working', true);
@@ -354,9 +362,9 @@ async function main() {
   const nkData = post('leo', 'lost', img('lost_found/leo/n1'), { species: 'turtle' });
   await db.collection('lost_found_posts').doc('n1').set(nkData);
   await autoMatch(test.firestore.makeDocumentSnapshot(nkData, 'lost_found_posts/n1'), { params: { docId: 'n1' } });
-  report('missing key: auto-match uses no quota and leaves the post pending',
+  report('missing key: auto-match uses no quota and marks the post AI-unavailable',
     await usage('leo', 'lostFoundAutoMatch') === 0 &&
-    (await db.collection('lost_found_posts').doc('n1').get()).data().matchingStatus === 'pending');
+    (await db.collection('lost_found_posts').doc('n1').get()).data().matchingStatus === 'unavailable');
   process.env.GEMINI_API_KEY = 'test-secret-key';
 
   console.log(`\n${pass} passed, ${fail} failed`);
