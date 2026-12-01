@@ -5,8 +5,13 @@ class FcmDatasource {
 
   FcmDatasource(this._db);
 
+  // Push tokens are private account details (SEC-1): they live in
+  // users/{uid}/private/account, readable only by the owner and admins.
+  DocumentReference<Map<String, dynamic>> _account(String uid) =>
+      _db.collection('users').doc(uid).collection('private').doc('account');
+
   Future<void> saveToken(String uid, String token) async {
-    await _db.collection('users').doc(uid).set(
+    await _account(uid).set(
       {'fcmTokens': FieldValue.arrayUnion([token])},
       SetOptions(merge: true),
     );
@@ -14,7 +19,7 @@ class FcmDatasource {
 
   Future<void> removeToken(String uid, String token) async {
     try {
-      await _db.collection('users').doc(uid).update({
+      await _account(uid).update({
         'fcmTokens': FieldValue.arrayRemove([token]),
       });
     } on FirebaseException catch (e) {

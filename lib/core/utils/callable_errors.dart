@@ -28,6 +28,13 @@ String callableErrorMessage(
       return 'חיפוש ה-AI כבר מתבצע עבור הדיווח הזה. המתן/י לסיומו.';
     case 'image_unusable':
       return 'לא ניתן לעבד את התמונה של אחד הדיווחים.';
+    // Account deletion (PRIV-1).
+    case 'reauth_required':
+      return 'מטעמי אבטחה יש להזין שוב את הסיסמה לפני מחיקת החשבון.';
+    case 'last_admin':
+      return 'לא ניתן למחוק את החשבון של המנהל/ת האחרון/ה. יש למנות מנהל/ת נוסף/ת קודם.';
+    case 'deletion_incomplete':
+      return 'מחיקת החשבון לא הושלמה. נסה/י שוב — המחיקה תמשיך מהמקום שבו נעצרה.';
   }
 
   switch (error.code) {

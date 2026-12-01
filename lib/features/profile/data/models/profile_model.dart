@@ -22,16 +22,25 @@ class ProfileModel extends UserProfile {
     super.showLocation,
   });
 
-  factory ProfileModel.fromFirestore(DocumentSnapshot doc) {
-    final data = doc.data() as Map<String, dynamic>? ?? {};
+  /// [private] is users/{uid}/private/account — only readable for the
+  /// signed-in user's own profile (and by admins). Other users' profiles have
+  /// no private details; legacy public copies are used until the migration.
+  factory ProfileModel.fromFirestore(DocumentSnapshot doc,
+          {Map<String, dynamic>? private}) =>
+      ProfileModel.fromMap(doc.id, doc.data() as Map<String, dynamic>? ?? {},
+          private: private);
+
+  factory ProfileModel.fromMap(String uid, Map<String, dynamic> data,
+      {Map<String, dynamic>? private}) {
+    final p = private ?? const <String, dynamic>{};
     return ProfileModel(
-      uid: doc.id,
+      uid: uid,
       name: data['name'] as String? ?? '',
-      email: data['email'] as String? ?? '',
-      phone: data['phone'] as String?,
+      email: p['email'] as String? ?? data['email'] as String? ?? '',
+      phone: p['phone'] as String? ?? data['phone'] as String?,
       photoUrl: data['photoUrl'] as String?,
       bio: data['bio'] as String?,
-      location: data['location'] as String?,
+      location: p['location'] as String? ?? data['location'] as String?,
       role: UserRole.fromString(
               data['role'] as String? ?? data['userType'] as String?) ??
           UserRole.petOwner,

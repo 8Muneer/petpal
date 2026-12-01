@@ -3,13 +3,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:go_router/go_router.dart';
 
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:petpal/core/constants/app_constants.dart';
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:petpal/core/legal/legal_documents.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/widgets/app_button.dart';
 import 'package:petpal/core/widgets/app_card.dart';
 import 'package:petpal/core/widgets/app_scaffold.dart';
-import 'package:petpal/features/feed/presentation/providers/feed_provider.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 
 class SecurityScreen extends ConsumerStatefulWidget {
   const SecurityScreen({super.key});
@@ -23,6 +23,7 @@ class _SecurityScreenState extends ConsumerState<SecurityScreen> {
   final _newPassController = TextEditingController();
   final _confirmPassController = TextEditingController();
   bool _isLoading = false;
+  bool _isDeleting = false;
   bool _showCurrentPass = false;
   bool _showNewPass = false;
   bool _showConfirmPass = false;
@@ -111,87 +112,66 @@ class _SecurityScreenState extends ConsumerState<SecurityScreen> {
     }
   }
 
-  void _confirmDeleteAccount() {
-    showDialog<void>(
+  /// PRIV-1: deletion runs on the server (deleteAccount), which removes the
+  /// account's data and the sign-in itself. It requires a sign-in within the
+  /// last few minutes, so the password is asked for first.
+  Future<void> _confirmDeleteAccount() async {
+    final password = await showDialog<String>(
       context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          backgroundColor: Colors.white,
-          surfaceTintColor: Colors.transparent,
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-          title: const Text(
-            'מחיקת חשבון',
-            style: TextStyle(
-              fontWeight: FontWeight.w900,
-              color: AppColors.error,
-            ),
-          ),
-          content: const Text(
-            'האם את/ה בטוח/ה? פעולה זו תמחק את החשבון לצמיתות ולא ניתן לשחזר אותו.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('ביטול'),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _deleteAccount();
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppColors.error,
-                foregroundColor: Colors.white,
-                elevation: 0,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-              ),
-              child: const Text('מחק/י חשבון',
-                  style: TextStyle(fontWeight: FontWeight.w900)),
-            ),
-          ],
-        ),
-      ),
+      builder: (ctx) => const _DeleteAccountDialog(),
     );
+    if (password == null || !mounted) return;
+    await _deleteAccount(password);
   }
 
-  Future<void> _deleteAccount() async {
-    setState(() => _isLoading = true);
+  Future<void> _deleteAccount(String password) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null || user.email == null) {
+      _showSnack('משתמש לא מחובר', isError: true);
+      return;
+    }
+    setState(() => _isDeleting = true);
     try {
-      final user = FirebaseAuth.instance.currentUser;
-      if (user == null) return;
+      await user.reauthenticateWithCredential(
+        EmailAuthProvider.credential(email: user.email!, password: password),
+      );
+      // The callable checks auth_time, so send the fresh token.
+      await user.getIdToken(true);
+      await FirebaseFunctions.instance
+          .httpsCallable(
+            'deleteAccount',
+            options: HttpsCallableOptions(timeout: const Duration(minutes: 9)),
+          )
+          .call<dynamic>();
 
-      // 1. Delete all user's feed posts (and their comments)
-      await ref.read(feedRepositoryProvider).deleteAllUserPosts(user.uid);
-
-      // 2. Delete Firestore user document
-      await FirebaseFirestore.instance
-          .collection(AppConstants.usersCollection)
-          .doc(user.uid)
-          .delete();
-
-      // 3. Delete the Firebase Auth account
-      await user.delete();
-
+      // The sign-in no longer exists on the server; drop the local session.
+      try {
+        await FirebaseAuth.instance.signOut();
+      } catch (_) {}
       if (!mounted) return;
+      _showSnack('החשבון נמחק. תודה שהיית איתנו 🐾');
       context.go('/');
     } on FirebaseAuthException catch (e) {
       if (!mounted) return;
-      setState(() => _isLoading = false);
-      if (e.code == 'requires-recent-login') {
-        _showSnack('נא להתנתק ולהתחבר מחדש לפני מחיקת חשבון', isError: true);
-      } else {
-        _showSnack('שגיאה במחיקת חשבון', isError: true);
-      }
-    } catch (_) {
+      setState(() => _isDeleting = false);
+      _showSnack(
+        switch (e.code) {
+          'wrong-password' || 'invalid-credential' => 'הסיסמה שגויה',
+          'too-many-requests' => 'יותר מדי ניסיונות. נסה/י שוב מאוחר יותר.',
+          'network-request-failed' =>
+            'אין חיבור לשרת. בדוק/י את החיבור ונסה/י שוב.',
+          _ => 'לא ניתן לאמת את הסיסמה. נסה/י שוב.',
+        },
+        isError: true,
+      );
+    } catch (e) {
       if (!mounted) return;
-      setState(() => _isLoading = false);
-      _showSnack('שגיאה במחיקת חשבון', isError: true);
+      setState(() => _isDeleting = false);
+      _showSnack(
+        callableErrorMessage(e,
+            fallback: 'מחיקת החשבון לא הושלמה. נסה/י שוב.'),
+        isError: true,
+      );
     }
   }
 
@@ -340,7 +320,7 @@ class _SecurityScreenState extends ConsumerState<SecurityScreen> {
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        'מחיקת החשבון תסיר את כל המידע שלך לצמיתות.',
+                        'מחיקת החשבון תסיר את המידע שלך לצמיתות. הזמנות, שיחות וביקורות שכתבת יישארו אצל הצד השני בשם "משתמש שנמחק".',
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
                           color: AppColors.textSecondary.withValues(alpha: 0.82),
@@ -349,7 +329,9 @@ class _SecurityScreenState extends ConsumerState<SecurityScreen> {
                       const SizedBox(height: 12),
                       InkWell(
                         borderRadius: BorderRadius.circular(14),
-                        onTap: _confirmDeleteAccount,
+                        onTap: (_isDeleting || _isLoading)
+                            ? null
+                            : _confirmDeleteAccount,
                         child: Container(
                           height: 48,
                           decoration: BoxDecoration(
@@ -359,15 +341,25 @@ class _SecurityScreenState extends ConsumerState<SecurityScreen> {
                                 color:
                                     AppColors.error.withValues(alpha: 0.35)),
                           ),
-                          child: const Row(
+                          child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              Icon(Icons.delete_forever_rounded,
-                                  color: AppColors.error, size: 20),
-                              SizedBox(width: 8),
+                              if (_isDeleting)
+                                const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2, color: AppColors.error),
+                                )
+                              else
+                                const Icon(Icons.delete_forever_rounded,
+                                    color: AppColors.error, size: 20),
+                              const SizedBox(width: 8),
                               Text(
-                                'מחק/י את החשבון',
-                                style: TextStyle(
+                                _isDeleting
+                                    ? 'מוחק את החשבון…'
+                                    : 'מחק/י את החשבון',
+                                style: const TextStyle(
                                   fontWeight: FontWeight.w900,
                                   color: AppColors.error,
                                 ),
@@ -436,6 +428,129 @@ class _PasswordField extends StatelessWidget {
           borderSide:
               const BorderSide(color: AppColors.primary, width: 1.6),
         ),
+      ),
+    );
+  }
+}
+
+/// Explains what deletion does and collects the password for re-authentication.
+class _DeleteAccountDialog extends StatefulWidget {
+  const _DeleteAccountDialog();
+
+  @override
+  State<_DeleteAccountDialog> createState() => _DeleteAccountDialogState();
+}
+
+class _DeleteAccountDialogState extends State<_DeleteAccountDialog> {
+  final _passwordController = TextEditingController();
+  bool _obscure = true;
+
+  @override
+  void dispose() {
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const bodyStyle = TextStyle(
+        fontSize: 13.5, height: 1.45, color: AppColors.textSecondary);
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+        title: const Text(
+          'מחיקת חשבון',
+          style: TextStyle(fontWeight: FontWeight.w900, color: AppColors.error),
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'המחיקה סופית ולא ניתן לשחזר את החשבון.',
+                style: TextStyle(
+                    fontWeight: FontWeight.w800, color: AppColors.textPrimary),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                '• יימחקו: הפרופיל, פרטי הקשר, חיות המחמד, הפוסטים והתגובות, '
+                'דיווחי אבוד/נמצא, השירותים והבקשות שפרסמת, מסמכי האימות, '
+                'ההתראות והתמונות שלך.',
+                style: bodyStyle,
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                '• הזמנות, שיחות וביקורות שכתבת יישארו אצל הצד השני, '
+                'אך שמך ותמונתך יוסרו מהן ויוצג "משתמש שנמחק".',
+                style: bodyStyle,
+              ),
+              const SizedBox(height: 6),
+              GestureDetector(
+                onTap: () => context.push(LegalDocuments.privacyRoute),
+                child: const Text(
+                  'פרטים נוספים במדיניות הפרטיות',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    color: AppColors.primary,
+                    fontWeight: FontWeight.w700,
+                    decoration: TextDecoration.underline,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'לאישור, הזן/י את הסיסמה שלך:',
+                style: TextStyle(
+                    fontWeight: FontWeight.w700, color: AppColors.textPrimary),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _passwordController,
+                obscureText: _obscure,
+                autofocus: true,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  hintText: 'סיסמה',
+                  isDense: true,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12)),
+                  suffixIcon: IconButton(
+                    icon: Icon(_obscure
+                        ? Icons.visibility_off_rounded
+                        : Icons.visibility_rounded),
+                    onPressed: () => setState(() => _obscure = !_obscure),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('ביטול'),
+          ),
+          ElevatedButton(
+            onPressed: _passwordController.text.isEmpty
+                ? null
+                : () => Navigator.pop(context, _passwordController.text),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.error,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+            child: const Text('מחק/י לצמיתות',
+                style: TextStyle(fontWeight: FontWeight.w900)),
+          ),
+        ],
       ),
     );
   }

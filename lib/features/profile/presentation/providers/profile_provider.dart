@@ -36,5 +36,5 @@ final currentUserProfileProvider = StreamProvider<UserProfile?>((ref) {
   final user = authState.valueOrNull;
   if (user == null) return Stream.value(null);
   final datasource = ref.watch(profileDatasourceProvider);
-  return datasource.watchProfile(user.uid);
+  return datasource.watchOwnProfile(user.uid);
 });

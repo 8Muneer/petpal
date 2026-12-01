@@ -1,4 +1,7 @@
+import 'dart:typed_data';
+
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:petpal/core/theme/app_theme.dart';
@@ -39,28 +42,34 @@ class VerificationDetailDialog extends ConsumerWidget {
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 12),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: _DocumentPanel(
-                    label: 'ID Document',
-                    icon: Icons.badge_outlined,
-                    url: request.resolvedIdPhotoUrl,
-                    onTap: _showFullScreenImage,
+            if (request.documentsPurged)
+              const Text(
+                'המסמכים נמחקו בהתאם למדיניות שמירת המידע (ההחלטה נשמרה).',
+                style: TextStyle(color: AppColors.textSecondary),
+              )
+            else
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: _DocumentPanel(
+                      label: 'ID Document',
+                      icon: Icons.badge_outlined,
+                      path: request.idPhotoStoragePath,
+                      legacyUrl: request.resolvedIdPhotoUrl,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _DocumentPanel(
-                    label: 'Live Face',
-                    icon: Icons.face_retouching_natural,
-                    url: request.resolvedSelfieUrl,
-                    onTap: _showFullScreenImage,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _DocumentPanel(
+                      label: 'Live Face',
+                      icon: Icons.face_retouching_natural,
+                      path: request.selfieStoragePath,
+                      legacyUrl: request.resolvedSelfieUrl,
+                    ),
                   ),
-                ),
-              ],
-            ),
+                ],
+              ),
             const SizedBox(height: 24),
             const Text(
               'Admin Notes',
@@ -109,22 +118,6 @@ class VerificationDetailDialog extends ConsumerWidget {
     );
   }
 
-  static void _showFullScreenImage(BuildContext context, String url) {
-    showDialog(
-      context: context,
-      builder: (context) => Dialog(
-        backgroundColor: Colors.black,
-        insetPadding: const EdgeInsets.all(16),
-        child: GestureDetector(
-          onTap: () => Navigator.of(context).pop(),
-          child: InteractiveViewer(
-            child: Image.network(url, fit: BoxFit.contain),
-          ),
-        ),
-      ),
-    );
-  }
-
   void _handleAction(BuildContext context, WidgetRef ref, String status) async {
     final adminRepo = ref.read(adminRepositoryProvider);
     final adminId = FirebaseAuth.instance.currentUser?.uid ?? '';
@@ -147,24 +140,75 @@ class VerificationDetailDialog extends ConsumerWidget {
   }
 }
 
-/// A single labeled verification photo (ID document or live face). Shows a
-/// placeholder when the URL is missing — e.g. a legacy request that predates
-/// the live-face layer, where only the ID document is present.
-class _DocumentPanel extends StatelessWidget {
+/// Verification images are read with an authenticated Storage request
+/// (PRIV-2) — storage.rules allow only the owner and admins — never through a
+/// permanent download URL. Cached per path while the dialog is open.
+final _verificationImageProvider =
+    FutureProvider.autoDispose.family<Uint8List?, String>((ref, path) {
+  return FirebaseStorage.instance.ref(path).getData(10 * 1024 * 1024);
+});
+
+/// A single labeled verification photo (ID document or live face). Prefers the
+/// Storage [path]; [legacyUrl] covers requests created before PRIV-2 until
+/// the migration converts them. Shows a placeholder when neither exists.
+class _DocumentPanel extends ConsumerWidget {
   final String label;
   final IconData icon;
-  final String? url;
-  final void Function(BuildContext, String) onTap;
+  final String? path;
+  final String? legacyUrl;
 
   const _DocumentPanel({
     required this.label,
     required this.icon,
-    required this.url,
-    required this.onTap,
+    required this.path,
+    required this.legacyUrl,
   });
 
+  static const _placeholder = Center(
+    child: Icon(Icons.image_not_supported_outlined, color: Colors.grey),
+  );
+  static const _broken = Center(child: Icon(Icons.broken_image, color: Colors.grey));
+  static const _loading = Center(
+    child: SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2)),
+  );
+
+  void _showFullScreen(BuildContext context, Widget image) {
+    showDialog(
+      context: context,
+      builder: (context) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(16),
+        child: GestureDetector(
+          onTap: () => Navigator.of(context).pop(),
+          child: InteractiveViewer(child: image),
+        ),
+      ),
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    Widget content = _placeholder;
+    VoidCallback? onTap;
+    if (path != null) {
+      final bytes = ref.watch(_verificationImageProvider(path!));
+      content = bytes.when(
+        data: (b) => b == null ? _broken : Image.memory(b, fit: BoxFit.cover),
+        loading: () => _loading,
+        error: (_, __) => _broken,
+      );
+      final b = bytes.valueOrNull;
+      if (b != null) onTap = () => _showFullScreen(context, Image.memory(b, fit: BoxFit.contain));
+    } else if (legacyUrl != null) {
+      content = Image.network(
+        legacyUrl!,
+        fit: BoxFit.cover,
+        errorBuilder: (context, error, stackTrace) => _broken,
+        loadingBuilder: (context, child, progress) => progress == null ? child : _loading,
+      );
+      onTap = () => _showFullScreen(context, Image.network(legacyUrl!, fit: BoxFit.contain));
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -186,34 +230,14 @@ class _DocumentPanel extends StatelessWidget {
         AspectRatio(
           aspectRatio: 1,
           child: GestureDetector(
-            onTap: url == null ? null : () => onTap(context, url!),
+            onTap: onTap,
             child: Container(
               clipBehavior: Clip.antiAlias,
               decoration: BoxDecoration(
                 color: Colors.grey[200],
                 borderRadius: BorderRadius.circular(16),
               ),
-              child: url == null
-                  ? const Center(
-                      child: Icon(Icons.image_not_supported_outlined,
-                          color: Colors.grey),
-                    )
-                  : Image.network(
-                      url!,
-                      fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) =>
-                          const Icon(Icons.broken_image, color: Colors.grey),
-                      loadingBuilder: (context, child, progress) {
-                        if (progress == null) return child;
-                        return const Center(
-                          child: SizedBox(
-                            width: 24,
-                            height: 24,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                        );
-                      },
-                    ),
+              child: content,
             ),
           ),
         ),

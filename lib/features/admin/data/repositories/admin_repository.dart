@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:rxdart/rxdart.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:petpal/features/admin/domain/entities/verification_request.dart';
@@ -103,11 +104,37 @@ class AdminRepository {
   }
 
   // --- User Oversight ---
+  /// Public profiles merged with private account details (SEC-1: email and
+  /// phone live in users/{uid}/private/account, readable by admins through
+  /// the collection-group rule). Legacy public copies are kept as a fallback.
   Stream<List<Map<String, dynamic>>> watchAllUsers() {
-    return _firestore.collection('users').orderBy('name').snapshots().map(
-        (snapshot) => snapshot.docs
-            .map((doc) => {...doc.data(), 'uid': doc.id})
-            .toList());
+    final users = _firestore.collection('users').orderBy('name').snapshots();
+    final accounts = _firestore
+        .collectionGroup('private')
+        .snapshots()
+        .map<Map<String, Map<String, dynamic>>>((snap) => {
+              for (final doc in snap.docs)
+                if (doc.id == 'account' && doc.reference.parent.parent != null)
+                  doc.reference.parent.parent!.id: doc.data(),
+            })
+        // Never let the private side block the directory.
+        .onErrorReturn(const {})
+        .startWith(const {});
+    return Rx.combineLatest2(
+      users,
+      accounts,
+      (QuerySnapshot<Map<String, dynamic>> snapshot,
+              Map<String, Map<String, dynamic>> privateByUid) =>
+          snapshot.docs.map((doc) {
+        final p = privateByUid[doc.id] ?? const <String, dynamic>{};
+        return <String, dynamic>{
+          ...doc.data(),
+          if (p['email'] != null) 'email': p['email'],
+          if (p['phone'] != null) 'phone': p['phone'],
+          'uid': doc.id,
+        };
+      }).toList(),
+    );
   }
 
   Future<void> updateUserStatus(String userId, bool isActive) async {

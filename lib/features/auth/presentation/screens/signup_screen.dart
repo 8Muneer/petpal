@@ -6,6 +6,7 @@ import 'package:firebase_storage/firebase_storage.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:go_router/go_router.dart';
 
+import 'package:petpal/core/legal/legal_documents.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/utils/validators.dart';
 import 'package:petpal/features/auth/data/datasources/id_photo_service.dart';
@@ -269,17 +270,18 @@ class _SignupScreenState extends State<SignupScreen>
   /// Returns false (instead of throwing) so the caller can offer a retry.
   Future<bool> _submitVerification(String uid) async {
     try {
-      final idPhotoUrl = await _idPhotoService.uploadIdPhoto(uid, _idPhoto!);
-      final selfieUrl  = await _idPhotoService.uploadSelfiePhoto(uid, _selfie!);
+      // Storage paths, not download URLs (PRIV-2).
+      final idPhotoPath = await _idPhotoService.uploadIdPhoto(uid, _idPhoto!);
+      final selfiePath  = await _idPhotoService.uploadSelfiePhoto(uid, _selfie!);
       await _verificationsRef.add({
         'userId':      uid,
         'userName':    _nameCtrl.text.trim(),
         'status':      'pending',
         // Typed fields let the admin review label each photo; `documents`
         // is kept for back-compat with the older untyped reader.
-        'idPhotoUrl':  idPhotoUrl,
-        'selfieUrl':   selfieUrl,
-        'documents':   [idPhotoUrl, selfieUrl],
+        'idPhotoPath': idPhotoPath,
+        'selfiePath':  selfiePath,
+        'documents':   [idPhotoPath, selfiePath],
         'requestedAt': FieldValue.serverTimestamp(),
       });
       return true;
@@ -361,15 +363,25 @@ class _SignupScreenState extends State<SignupScreen>
 
       if (uid != null) {
         try {
+          // Public profile — what other users may see (SEC-1).
           await _usersRef.doc(uid).set({
             'uid':        uid,
             'name':       _nameCtrl.text.trim(),
-            'email':      _emailCtrl.text.trim(),
-            if (!_isPetOwner) 'phone': _phoneCtrl.text.trim(),
             'role':       _isPetOwner ? 'petOwner' : 'serviceProvider',
             'isVerified': false,
             'createdAt':  FieldValue.serverTimestamp(),
             'updatedAt':  FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true));
+          // Private account details (owner + admins only), plus a record of
+          // which terms/privacy versions the user accepted.
+          await _usersRef.doc(uid).collection('private').doc('account').set({
+            'email':             cred.user?.email ?? _emailCtrl.text.trim(),
+            if (!_isPetOwner) 'phone': _phoneCtrl.text.trim(),
+            'termsVersion':      LegalDocuments.termsVersion,
+            'termsAcceptedAt':   FieldValue.serverTimestamp(),
+            'privacyVersion':    LegalDocuments.privacyVersion,
+            'privacyAcceptedAt': FieldValue.serverTimestamp(),
+            'createdAt':         FieldValue.serverTimestamp(),
           }, SetOptions(merge: true));
         } catch (_) {}
 
@@ -645,6 +657,10 @@ class _SignupScreenState extends State<SignupScreen>
                           accepted: _acceptTerms,
                           onTap: () =>
                               setState(() => _acceptTerms = !_acceptTerms),
+                          onOpenTerms: () =>
+                              context.push(LegalDocuments.termsRoute),
+                          onOpenPrivacy: () =>
+                              context.push(LegalDocuments.privacyRoute),
                         ),
 
                         const SizedBox(height: 28),
@@ -1074,8 +1090,15 @@ class _GlassRoleTile extends StatelessWidget {
 class _GlassTermsRow extends StatelessWidget {
   final bool         accepted;
   final VoidCallback onTap;
+  final VoidCallback onOpenTerms;
+  final VoidCallback onOpenPrivacy;
 
-  const _GlassTermsRow({required this.accepted, required this.onTap});
+  const _GlassTermsRow({
+    required this.accepted,
+    required this.onTap,
+    required this.onOpenTerms,
+    required this.onOpenPrivacy,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -1114,19 +1137,41 @@ class _GlassTermsRow extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(
-              'אני מאשר/ת את תנאי השימוש והמדיניות',
-              style: TextStyle(
-                color:      Colors.white.withValues(alpha: 0.80),
-                fontSize:   13,
-                fontWeight: FontWeight.w500,
-              ),
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text('אני מאשר/ת את ', style: _style()),
+                _link('תנאי השימוש', onOpenTerms),
+                Text(' ואת ', style: _style()),
+                _link('מדיניות הפרטיות', onOpenPrivacy),
+              ],
             ),
           ),
         ],
       ),
     );
   }
+}
+
+extension on _GlassTermsRow {
+  TextStyle _style() => TextStyle(
+        color:      Colors.white.withValues(alpha: 0.80),
+        fontSize:   13,
+        fontWeight: FontWeight.w500,
+      );
+
+  Widget _link(String label, VoidCallback onTap) => GestureDetector(
+        onTap: onTap,
+        child: Text(
+          label,
+          style: _style().copyWith(
+            color: Colors.white,
+            fontWeight: FontWeight.w700,
+            decoration: TextDecoration.underline,
+            decorationColor: Colors.white,
+          ),
+        ),
+      );
 }
 
 // ── Gradient submit button ────────────────────────────────────────────────────

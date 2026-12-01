@@ -35,12 +35,15 @@ class IdPhotoService {
     );
   }
 
-  /// Upload the picked ID photo to Firebase Storage and return the download URL.
+  /// Upload the picked ID photo and return its Storage path. No download URL
+  /// is created or stored (PRIV-2): admins open the image through an
+  /// authenticated Storage read, which storage.rules limit to the owner and
+  /// admins — a permanent tokenized URL would bypass those rules.
   Future<String> uploadIdPhoto(String uid, XFile file) async {
     return _uploadTo('id_photos/$uid', file);
   }
 
-  /// Upload the live face photo to Firebase Storage and return the download URL.
+  /// Upload the live face photo and return its Storage path (see above).
   /// Stored under a separate path from the ID so Storage rules and the admin
   /// review can treat the two documents distinctly.
   Future<String> uploadSelfiePhoto(String uid, XFile file) async {
@@ -54,6 +57,6 @@ class IdPhotoService {
       bytes,
       SettableMetadata(contentType: 'image/jpeg'),
     );
-    return ref.getDownloadURL();
+    return ref.fullPath;
   }
 }
