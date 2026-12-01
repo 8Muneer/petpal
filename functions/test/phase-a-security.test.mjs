@@ -109,6 +109,38 @@ await check('[B] users cannot pre-create or delete one-time AI claims', async ()
   await assertFails(deleteDoc(doc(db('alice'), 'usage_limits/claim__lostFoundAutoMatch__lostA')));
 });
 
+// ── Phase B: Lost & Found AI results and matching state are server-only ────
+
+const lfPost = (extra = {}) => ({
+  reporterUid: 'alice', reporterName: 'Alice', type: 'lost', petName: 'Rex', species: 'dog',
+  breed: '', color: 'brown', description: '', area: 'TLV', imageUrl: 'https://x/img', size: null,
+  gender: null, status: 'active', matchingStatus: 'pending', matches: [], latitude: null,
+  longitude: null, createdAt: serverTimestamp(), ...extra,
+});
+await check('[B] the app\'s real Lost & Found post payload is still accepted', async () => {
+  await assertSucceeds(setDoc(doc(db('alice'), 'lost_found_posts/lf1'), lfPost()));
+});
+await check('[B] a post cannot be created with fabricated AI matches', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'lost_found_posts/lf2'), lfPost({
+    matches: [{ postId: 'x', confidence: 99, reason: 'fake' }] })));
+});
+await check('[B] a post cannot be created already marked as matched', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'lost_found_posts/lf3'), lfPost({ matchingStatus: 'done' })));
+});
+await check('[B] a post cannot be created with a forged run lease or embedding', async () => {
+  await assertFails(setDoc(doc(db('alice'), 'lost_found_posts/lf4'), lfPost({ matchingRunId: 'r', matchingLeaseExpiresAt: new Date(4102444800000) })));
+  await assertFails(setDoc(doc(db('alice'), 'lost_found_posts/lf5'), lfPost({ matchEmbedding: [1, 2, 3] })));
+});
+await check('[B] the reporter can still mark their post resolved', async () => {
+  await assertSucceeds(updateDoc(doc(db('alice'), 'lost_found_posts/lf1'), { status: 'resolved' }));
+});
+await check('[B] the reporter cannot change AI results, status, lease or embedding', async () => {
+  for (const field of [{ matches: [{ postId: 'y' }] }, { matchingStatus: 'done' }, { matchingRunId: 'r2' },
+    { matchingLeaseExpiresAt: new Date(0) }, { matchingError: null }, { matchEmbedding: [9] }]) {
+    await assertFails(updateDoc(doc(db('alice'), 'lost_found_posts/lf1'), field));
+  }
+});
+
 // ── A2: walk/sitting requests can only be created by their real owner ───────
 
 for (const col of ['walk_requests', 'sitting_requests']) {

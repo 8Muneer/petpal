@@ -247,17 +247,29 @@ service cloud.firestore {
     }
 
     match /lost_found_posts/{docId} {
+      // Fields written only by the matching Cloud Functions (Admin SDK bypasses
+      // these rules): AI results, matching state and its run lease, and the
+      // cached text embedding used for ranking other users' posts.
+      function serverMatchingFields() {
+        return ['matches', 'matchingStatus', 'matchingRunId', 'matchingStartedAt',
+                'matchingLeaseExpiresAt', 'matchingFinishedAt', 'matchingError', 'matchEmbedding'];
+      }
+
       allow read: if request.auth != null;
+      // A new post starts un-matched: no AI results and status 'pending', so
+      // nobody can publish a post that already shows fabricated AI matches.
       allow create: if request.auth != null &&
-        request.resource.data.reporterUid == request.auth.uid;
+        request.resource.data.reporterUid == request.auth.uid &&
+        request.resource.data.get('matches', []).size() == 0 &&
+        request.resource.data.get('matchingStatus', 'pending') == 'pending' &&
+        !request.resource.data.keys().hasAny(['matchingRunId', 'matchingStartedAt',
+          'matchingLeaseExpiresAt', 'matchingFinishedAt', 'matchingError', 'matchEmbedding']);
       allow update: if request.auth != null &&
         // reporterUid is always immutable
         request.resource.data.reporterUid == resource.data.reporterUid &&
         // Only the reporter can update their own post from the client
         resource.data.reporterUid == request.auth.uid &&
-        // matches and matchingStatus are written exclusively by Cloud Functions
-        // (Admin SDK bypasses these rules — server writes are always allowed)
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['matches', 'matchingStatus']);
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(serverMatchingFields());
       allow delete: if request.auth != null && resource.data.reporterUid == request.auth.uid;
     }
 
