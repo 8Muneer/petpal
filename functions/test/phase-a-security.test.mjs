@@ -8,7 +8,7 @@ import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebas
 import { readFileSync } from 'fs';
 import {
   setDoc, doc, addDoc, updateDoc, deleteDoc, getDoc, getDocs, collection, writeBatch,
-  arrayUnion, arrayRemove, serverTimestamp, query, where, orderBy, limit, getCountFromServer,
+  arrayUnion, arrayRemove, serverTimestamp, query, where, orderBy, limit, getCountFromServer, collectionGroup, deleteField,
 } from 'firebase/firestore';
 import { ref, uploadBytes, getBytes, deleteObject } from 'firebase/storage';
 
@@ -141,6 +141,85 @@ await check('[B] the reporter cannot change AI results, status, lease or embeddi
   }
 });
 
+// ── Phase C (SEC-1): private account details live in users/{uid}/private ───
+
+const dbAs = (uid, email) => testEnv.authenticatedContext(uid, { email }).firestore();
+await check('[C] signup: public profile without private fields is accepted', async () => {
+  await assertSucceeds(setDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu'), {
+    uid: 'newu', name: 'New', role: 'petOwner', isVerified: false, createdAt: serverTimestamp() }));
+});
+await check('[C] public profile cannot carry email, phone, location or push tokens', async () => {
+  for (const f of [{ email: 'a@x.test' }, { phone: '050' }, { location: 'Haifa' }, { fcmTokens: ['t'] }]) {
+    await assertFails(setDoc(doc(dbAs('newu2', 'newu2@x.test'), 'users/newu2'), { name: 'N', role: 'petOwner', ...f }));
+  }
+});
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'users/legacy1'), { name: 'Legacy', role: 'petOwner', email: 'l@x.test', phone: '050' });
+});
+await check('[C] owner cannot add push tokens to the public profile', async () => {
+  await assertFails(updateDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu'), { fcmTokens: arrayUnion('t') }));
+});
+await check('[C] legacy private fields on a public profile can be removed but not changed', async () => {
+  await assertFails(updateDoc(doc(dbAs('legacy1', 'l@x.test'), 'users/legacy1'), { phone: '051' }));
+  await assertSucceeds(updateDoc(doc(dbAs('legacy1', 'l@x.test'), 'users/legacy1'), { phone: deleteField() }));
+});
+await check('[C] owner can still edit public profile fields', async () => {
+  await assertSucceeds(updateDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu'), { bio: 'hi', showPhone: false }));
+});
+await check('[C] owner writes their private account doc with their own sign-in email', async () => {
+  await assertSucceeds(setDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu/private/account'), {
+    email: 'newu@x.test', phone: '050-1', termsVersion: 'draft-2026-12', termsAcceptedAt: serverTimestamp() }));
+});
+await check('[C] owner cannot claim another email address', async () => {
+  await assertFails(setDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu/private/account'), { email: 'ceo@other.test' }));
+});
+await check('[C] private doc accepts only its known keys and the id "account"', async () => {
+  await assertFails(setDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu/private/account'), { role: 'admin' }));
+  await assertFails(setDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu/private/other'), { phone: '050' }));
+});
+await check('[C] push-token registration works in the private doc', async () => {
+  await assertSucceeds(setDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu/private/account'),
+    { fcmTokens: arrayUnion('tok1') }, { merge: true }));
+});
+await check('[C] another user cannot read or write someone\'s private details', async () => {
+  await assertFails(getDoc(doc(dbAs('mallory', 'm@x.test'), 'users/newu/private/account')));
+  await assertFails(setDoc(doc(dbAs('mallory', 'm@x.test'), 'users/newu/private/account'), { phone: '1' }, { merge: true }));
+});
+await check('[C] owner and admins can read the private details', async () => {
+  await assertSucceeds(getDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu/private/account')));
+  await assertSucceeds(getDoc(doc(db('admin1'), 'users/newu/private/account')));
+});
+await check('[C] admin user directory can list private docs (collection group); others cannot', async () => {
+  await assertSucceeds(getDocs(collectionGroup(db('admin1'), 'private')));
+  await assertFails(getDocs(collectionGroup(db('mallory'), 'private')));
+});
+await check('[C] nobody deletes private details from the app (server-side deletion only)', async () => {
+  await assertFails(deleteDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu/private/account')));
+});
+await check('[C] a user cannot delete their own profile doc directly (deleteAccount does it all)', async () => {
+  await assertFails(deleteDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu')));
+});
+await check('[C] other users still read public profiles (names, photos, ratings)', async () => {
+  await assertSucceeds(getDoc(doc(db('bob'), 'users/newu')));
+});
+await check('[C] account deletion job records are server-only', async () => {
+  await assertFails(getDoc(doc(dbAs('newu', 'newu@x.test'), 'account_deletions/newu')));
+  await assertFails(setDoc(doc(dbAs('newu', 'newu@x.test'), 'account_deletions/newu'), { status: 'completed' }));
+});
+await check('[C] verification requests store Storage paths (PRIV-2)', async () => {
+  await assertSucceeds(setDoc(doc(db('provP'), 'verification_requests/vp1'), {
+    userId: 'provP', userName: 'P', status: 'pending', idPhotoPath: 'id_photos/provP',
+    selfiePath: 'selfie_photos/provP', documents: ['id_photos/provP', 'selfie_photos/provP'], requestedAt: serverTimestamp() }));
+});
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'booking_requests/bk_del'), {
+    ownerUid: 'owner9', providerUid: 'goneProv', status: 'completed', providerDeleted: true });
+});
+await check('[C] a deleted provider\'s anonymized booking can no longer be reviewed', async () => {
+  await assertFails(setDoc(doc(db('owner9'), 'reviews/bk_del'), {
+    bookingId: 'bk_del', reviewerUid: 'owner9', providerId: 'goneProv', rating: 5 }));
+});
+
 // ── A2: walk/sitting requests can only be created by their real owner ───────
 
 for (const col of ['walk_requests', 'sitting_requests']) {
@@ -251,8 +330,8 @@ await check('[A5] user cannot sign up as a mock doc', async () => {
 await check('[A5] user can still edit their own profile', async () => {
   await assertSucceeds(updateDoc(doc(db('alice'), 'users/alice'), { name: 'Alice K', bio: 'dogs!' }));
 });
-await check('[A5] push token registration still works', async () => {
-  await assertSucceeds(setDoc(doc(db('alice'), 'users/alice'), { fcmTokens: arrayUnion('tok1') }, { merge: true }));
+await check('[A5] push token registration still works (private account doc since Phase C)', async () => {
+  await assertSucceeds(setDoc(doc(db('alice'), 'users/alice/private/account'), { fcmTokens: arrayUnion('tok1') }, { merge: true }));
 });
 
 // ── A6: conversations are exactly the two people in their ID ────────────────

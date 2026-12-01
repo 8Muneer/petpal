@@ -19,15 +19,20 @@ service cloud.firestore {
         : data.get('requestedDate', null);
     }
 
+    // SEC-1: account details that are nobody else's business. They live in
+    // users/{uid}/private/account (owner + admins only), never in the public
+    // profile doc that every signed-in user can read.
+    function privateUserFields() {
+      return ['email', 'phone', 'location', 'fcmTokens'];
+    }
+
     match /users/{userId} {
-      // SEC-1 PARTIAL CONTAINMENT — not a fix. User docs still mix public
-      // profile fields with private ones (email, phone, fcmTokens), and any
-      // signed-in user can still `get` any single doc by uid. What this stops
-      // is listing/querying the whole collection, i.e. dumping every user in
-      // one request; the app only ever reads user docs by id, and only admin
-      // screens (user directory, dashboard count, demo seeding) list them.
-      // The permanent fix — moving private fields to an owner/admin-only
-      // location — is mandatory in Phase C.
+      // users/{uid} is the PUBLIC profile: name, photo, bio, role, rating,
+      // services. Any signed-in user may get one by uid; only admins may list
+      // the collection (no bulk dumps). Private account details are in the
+      // private/account subdoc below and may not be written here — legacy
+      // copies can only be removed, never added or changed (the Phase C
+      // migration moves them out).
       allow get: if request.auth != null;
       allow list: if isAdmin();
       // role is restricted to non-privileged values on every create path —
@@ -48,7 +53,8 @@ service cloud.firestore {
          (request.resource.data.isMock == true && isAdmin())) &&
         request.resource.data.role in ['petOwner', 'serviceProvider'] &&
         (isAdmin() || request.resource.data.get('isVerified', false) == false) &&
-        (isAdmin() || request.resource.data.get('isMock', false) == false);
+        (isAdmin() || request.resource.data.get('isMock', false) == false) &&
+        (isAdmin() || !request.resource.data.keys().hasAny(privateUserFields()));
       // Rating aggregates (ratingAverage/reviewCount) are written exclusively by the
       // onReviewWrite Cloud Function (Admin SDK bypasses these rules) — no client
       // branch allows writing those fields, so a review can't be forged by any
@@ -66,10 +72,30 @@ service cloud.firestore {
          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isVerified']) ||
          request.resource.data.isVerified == false) &&
         (isAdmin() ||
-         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isActive', 'isMock']));
-      allow delete: if request.auth != null &&
-        (request.auth.uid == userId ||
-         (resource.data.isMock == true && isAdmin()));
+         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isActive', 'isMock'])) &&
+        (isAdmin() ||
+         (!request.resource.data.diff(resource.data).addedKeys().hasAny(privateUserFields()) &&
+          !request.resource.data.diff(resource.data).changedKeys().hasAny(privateUserFields())));
+      // Accounts are deleted only by the deleteAccount Cloud Function (Admin
+      // SDK), which removes every piece of the account consistently — a client
+      // deleting just this doc used to leave a signed-in account with no
+      // profile. Admin demo cleanup of mock users is unchanged.
+      allow delete: if request.auth != null && resource.data.isMock == true && isAdmin();
+
+      // Private account details (SEC-1): only the owner and admins can read
+      // them; only the owner writes them, and only these keys. The email must
+      // be the one on the caller's sign-in token, so nobody can claim another
+      // address. Deletion is server-side (deleteAccount).
+      match /private/{docId} {
+        allow get: if request.auth != null && (request.auth.uid == userId || isAdmin());
+        allow create, update: if request.auth != null && request.auth.uid == userId &&
+          docId == 'account' &&
+          request.resource.data.keys().hasOnly(['email', 'phone', 'location', 'fcmTokens',
+            'termsVersion', 'termsAcceptedAt', 'privacyVersion', 'privacyAcceptedAt',
+            'createdAt', 'updatedAt']) &&
+          (!('email' in request.resource.data) || request.resource.data.email == request.auth.token.email);
+        allow delete: if false;
+      }
 
       match /pets/{petId} {
         allow read: if request.auth != null;
@@ -301,6 +327,11 @@ service cloud.firestore {
       }
     }
 
+    // ── collection-group rule for private account docs: admin user directory ──
+    match /{path=**}/private/{docId} {
+      allow read: if isAdmin();
+    }
+
     // ── collection-group rule for applications (required for collectionGroup queries) ──
     match /{path=**}/applications/{applicationId} {
       allow read: if request.auth != null &&
@@ -399,7 +430,9 @@ service cloud.firestore {
          request.resource.data.rating <= 5 &&
          get(/databases/$(database)/documents/booking_requests/$(reviewId)).data.ownerUid == request.auth.uid &&
          get(/databases/$(database)/documents/booking_requests/$(reviewId)).data.providerUid == request.resource.data.providerId &&
-         get(/databases/$(database)/documents/booking_requests/$(reviewId)).data.status == 'completed') ||
+         get(/databases/$(database)/documents/booking_requests/$(reviewId)).data.status == 'completed' &&
+         // A deleted provider's anonymized bookings can't be reviewed any more.
+         get(/databases/$(database)/documents/booking_requests/$(reviewId)).data.get('providerDeleted', false) == false) ||
         (request.resource.data.isMock == true && isAdmin())
       );
       allow update: if request.auth != null &&
@@ -437,7 +470,7 @@ service cloud.firestore {
         request.resource.data.status == 'pending' &&
         request.resource.data.keys().hasOnly([
           'userId', 'userName', 'status', 'documents',
-          'idPhotoUrl', 'selfieUrl', 'requestedAt'
+          'idPhotoPath', 'selfiePath', 'idPhotoUrl', 'selfieUrl', 'requestedAt'
         ]);
       allow read: if request.auth != null && (
         isAdmin() || resource.data.userId == request.auth.uid

@@ -44,13 +44,22 @@ const admin = testEnv.authenticatedContext('admin1', { role: 'admin' });
 
 // Same writes, same order as signup_screen.dart.
 async function signupProvider(uid, name, { failFirstUpload = false } = {}) {
-  const ctx = testEnv.authenticatedContext(uid, {});
+  const email = `${uid}@x.com`;
+  const ctx = testEnv.authenticatedContext(uid, { email });
   const db = ctx.firestore();
   const storage = ctx.storage();
+  // Phase C (SEC-1): public profile without contact details…
   await setDoc(doc(db, `users/${uid}`), {
-    uid, name, email: `${uid}@x.com`, phone: '050',
+    uid, name,
     role: 'serviceProvider', isVerified: false,
     createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+  }, { merge: true });
+  // …and the private account doc with email, phone and accepted legal versions.
+  await setDoc(doc(db, `users/${uid}/private/account`), {
+    email, phone: '050',
+    termsVersion: 'draft-2026-12-01', termsAcceptedAt: serverTimestamp(),
+    privacyVersion: 'draft-2026-12-01', privacyAcceptedAt: serverTimestamp(),
+    createdAt: serverTimestamp(),
   }, { merge: true });
 
   if (failFirstUpload) {
@@ -60,11 +69,12 @@ async function signupProvider(uid, name, { failFirstUpload = false } = {}) {
 
   await uploadBytes(ref(storage, `id_photos/${uid}`), jpeg, asImage);
   await uploadBytes(ref(storage, `selfie_photos/${uid}`), jpeg, asImage);
-  const idPhotoUrl = `gs://petpal-platform/id_photos/${uid}`;
-  const selfieUrl = `gs://petpal-platform/selfie_photos/${uid}`;
+  // PRIV-2: Storage paths, never download URLs.
+  const idPhotoPath = `id_photos/${uid}`;
+  const selfiePath = `selfie_photos/${uid}`;
   const reqRef = await addDoc(collection(db, 'verification_requests'), {
     userId: uid, userName: name, status: 'pending',
-    idPhotoUrl, selfieUrl, documents: [idPhotoUrl, selfieUrl],
+    idPhotoPath, selfiePath, documents: [idPhotoPath, selfiePath],
     requestedAt: serverTimestamp(),
   });
   return reqRef.id;
