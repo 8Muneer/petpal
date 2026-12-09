@@ -7,11 +7,21 @@
     "deleteProtection": "DELETE_PROTECTION_DISABLED"
   },
   "storageBucket": {
-    "error": "timeout"
+    "location": "US-CENTRAL1",
+    "locationType": "region",
+    "storageClass": "REGIONAL",
+    "softDeletePolicy": {
+      "retentionDurationSeconds": "604800"
+    },
+    "versioning": "disabled",
+    "uniformBucketLevelAccess": false,
+    "publicAccessPrevention": "inherited",
+    "retrievedAt": "2026-12-10"
   },
-  "projectBuckets": {
-    "error": "timeout"
-  },
+  "projectBuckets": [
+    "gcf-sources-399710613869-us-central1",
+    "petpal-platform.firebasestorage.app"
+  ],
   "schedulerJobs": [
     {
       "name": "firebase-schedule-expireStaleBookings-us-central1",
