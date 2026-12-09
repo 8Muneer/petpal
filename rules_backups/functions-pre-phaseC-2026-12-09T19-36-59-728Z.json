@@ -1,0 +1,425 @@
+[
+  {
+    "name": "triageReport",
+    "status": "ACTIVE",
+    "versionId": "4",
+    "runtime": "nodejs22",
+    "entryPoint": "triageReport",
+    "availableMemoryMb": 512,
+    "timeout": "60s",
+    "maxInstances": 5,
+    "trigger": "https",
+    "updateTime": "2026-12-01T09:12:48.686Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [
+      {
+        "key": "GEMINI_API_KEY",
+        "secret": "GEMINI_API_KEY",
+        "version": "1"
+      }
+    ],
+    "labels": {
+      "firebase-functions-hash": "94a593a941ea49d74990a4fce1faa95322935066",
+      "deployment-tool": "cli-firebase",
+      "deployment-callable": "true"
+    }
+  },
+  {
+    "name": "setUserRole",
+    "status": "ACTIVE",
+    "versionId": "10",
+    "runtime": "nodejs22",
+    "entryPoint": "setUserRole",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 5,
+    "trigger": "https",
+    "updateTime": "2026-12-01T09:29:48.817Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "deployment-callable": "true",
+      "firebase-functions-hash": "bbecd6d6b8c7f6d9f472b309075d612a22c525ef"
+    }
+  },
+  {
+    "name": "onPostDelete",
+    "status": "ACTIVE",
+    "versionId": "10",
+    "runtime": "nodejs22",
+    "entryPoint": "onPostDelete",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 3000,
+    "trigger": "providers/cloud.firestore/eventTypes/document.delete",
+    "eventResource": "projects/petpal-platform/databases/(default)/documents/posts/{postId}",
+    "updateTime": "2026-07-11T15:52:08.917Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "firebase-functions-hash": "a990da2b50d9ca74abad0b30f9e3d1d5e7399eae"
+    }
+  },
+  {
+    "name": "acceptServiceApplication",
+    "status": "ACTIVE",
+    "versionId": "5",
+    "runtime": "nodejs22",
+    "entryPoint": "acceptServiceApplication",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 20,
+    "trigger": "https",
+    "updateTime": "2026-12-01T09:29:38.743Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "deployment-callable": "true",
+      "firebase-functions-hash": "bbecd6d6b8c7f6d9f472b309075d612a22c525ef"
+    }
+  },
+  {
+    "name": "onReviewWrite",
+    "status": "ACTIVE",
+    "versionId": "10",
+    "runtime": "nodejs22",
+    "entryPoint": "onReviewWrite",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 3000,
+    "trigger": "providers/cloud.firestore/eventTypes/document.write",
+    "eventResource": "projects/petpal-platform/databases/(default)/documents/reviews/{reviewId}",
+    "updateTime": "2026-07-11T15:52:07.132Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "firebase-functions-hash": "a990da2b50d9ca74abad0b30f9e3d1d5e7399eae"
+    }
+  },
+  {
+    "name": "onBookingStatusChange",
+    "status": "ACTIVE",
+    "versionId": "11",
+    "runtime": "nodejs22",
+    "entryPoint": "onBookingStatusChange",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 3000,
+    "trigger": "providers/cloud.firestore/eventTypes/document.update",
+    "eventResource": "projects/petpal-platform/databases/(default)/documents/booking_requests/{bookingId}",
+    "updateTime": "2026-07-11T15:52:08.108Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "firebase-functions-hash": "a990da2b50d9ca74abad0b30f9e3d1d5e7399eae"
+    }
+  },
+  {
+    "name": "onCommentDelete",
+    "status": "ACTIVE",
+    "versionId": "1",
+    "runtime": "nodejs22",
+    "entryPoint": "onCommentDelete",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 3000,
+    "trigger": "providers/cloud.firestore/eventTypes/document.delete",
+    "eventResource": "projects/petpal-platform/databases/(default)/documents/posts/{postId}/comments/{commentId}",
+    "updateTime": "2026-11-30T15:42:20.608691411Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "firebase-functions-hash": "06e92ba5a3794540fae5bf696c3d6ad19da6521c"
+    }
+  },
+  {
+    "name": "onBookingCreate",
+    "status": "ACTIVE",
+    "versionId": "10",
+    "runtime": "nodejs22",
+    "entryPoint": "onBookingCreate",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 3000,
+    "trigger": "providers/cloud.firestore/eventTypes/document.create",
+    "eventResource": "projects/petpal-platform/databases/(default)/documents/booking_requests/{bookingId}",
+    "updateTime": "2026-07-11T15:52:09.686Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "firebase-functions-hash": "a990da2b50d9ca74abad0b30f9e3d1d5e7399eae"
+    }
+  },
+  {
+    "name": "rerunLostFoundMatching",
+    "status": "ACTIVE",
+    "versionId": "9",
+    "runtime": "nodejs22",
+    "entryPoint": "rerunLostFoundMatching",
+    "availableMemoryMb": 512,
+    "timeout": "300s",
+    "maxInstances": 5,
+    "trigger": "https",
+    "updateTime": "2026-12-01T09:12:45.919Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [
+      {
+        "key": "GEMINI_API_KEY",
+        "secret": "GEMINI_API_KEY",
+        "version": "1"
+      }
+    ],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "deployment-callable": "true",
+      "firebase-functions-hash": "94a593a941ea49d74990a4fce1faa95322935066"
+    }
+  },
+  {
+    "name": "onLostFoundCreate",
+    "status": "ACTIVE",
+    "versionId": "11",
+    "runtime": "nodejs22",
+    "entryPoint": "onLostFoundCreate",
+    "availableMemoryMb": 512,
+    "timeout": "300s",
+    "maxInstances": 10,
+    "trigger": "providers/cloud.firestore/eventTypes/document.create",
+    "eventResource": "projects/petpal-platform/databases/(default)/documents/lost_found_posts/{docId}",
+    "updateTime": "2026-12-01T09:12:43.718Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [
+      {
+        "key": "GEMINI_API_KEY",
+        "secret": "GEMINI_API_KEY",
+        "version": "1"
+      }
+    ],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "firebase-functions-hash": "94a593a941ea49d74990a4fce1faa95322935066"
+    }
+  },
+  {
+    "name": "checkProviderAvailability",
+    "status": "ACTIVE",
+    "versionId": "4",
+    "runtime": "nodejs22",
+    "entryPoint": "checkProviderAvailability",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 20,
+    "trigger": "https",
+    "updateTime": "2026-12-01T09:12:35.181Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-callable": "true",
+      "firebase-functions-hash": "bbecd6d6b8c7f6d9f472b309075d612a22c525ef",
+      "deployment-tool": "cli-firebase"
+    }
+  },
+  {
+    "name": "onCommentCreate",
+    "status": "ACTIVE",
+    "versionId": "1",
+    "runtime": "nodejs22",
+    "entryPoint": "onCommentCreate",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 3000,
+    "trigger": "providers/cloud.firestore/eventTypes/document.create",
+    "eventResource": "projects/petpal-platform/databases/(default)/documents/posts/{postId}/comments/{commentId}",
+    "updateTime": "2026-11-30T15:42:16.504261023Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "firebase-functions-hash": "06e92ba5a3794540fae5bf696c3d6ad19da6521c"
+    }
+  },
+  {
+    "name": "compareLostFoundPair",
+    "status": "ACTIVE",
+    "versionId": "9",
+    "runtime": "nodejs22",
+    "entryPoint": "compareLostFoundPair",
+    "availableMemoryMb": 512,
+    "timeout": "120s",
+    "maxInstances": 10,
+    "trigger": "https",
+    "updateTime": "2026-12-01T09:12:47.590Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [
+      {
+        "key": "GEMINI_API_KEY",
+        "secret": "GEMINI_API_KEY",
+        "version": "1"
+      }
+    ],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "deployment-callable": "true",
+      "firebase-functions-hash": "94a593a941ea49d74990a4fce1faa95322935066"
+    }
+  },
+  {
+    "name": "expireStaleBookings",
+    "status": "ACTIVE",
+    "versionId": "5",
+    "runtime": "nodejs22",
+    "entryPoint": "expireStaleBookings",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 3000,
+    "trigger": "google.pubsub.topic.publish",
+    "eventResource": "projects/petpal-platform/topics/firebase-schedule-expireStaleBookings-us-central1",
+    "updateTime": "2026-07-11T15:52:09.097Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "deployment-scheduled": "true",
+      "firebase-functions-hash": "a990da2b50d9ca74abad0b30f9e3d1d5e7399eae"
+    }
+  },
+  {
+    "name": "onMessageCreate",
+    "status": "ACTIVE",
+    "versionId": "10",
+    "runtime": "nodejs22",
+    "entryPoint": "onMessageCreate",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 3000,
+    "trigger": "providers/cloud.firestore/eventTypes/document.create",
+    "eventResource": "projects/petpal-platform/databases/(default)/documents/conversations/{conversationId}/messages/{messageId}",
+    "updateTime": "2026-07-11T15:52:08.731Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "firebase-functions-hash": "a990da2b50d9ca74abad0b30f9e3d1d5e7399eae"
+    }
+  },
+  {
+    "name": "seedMockAdmins",
+    "status": "ACTIVE",
+    "versionId": "11",
+    "runtime": "nodejs22",
+    "entryPoint": "seedMockAdmins",
+    "availableMemoryMb": 256,
+    "timeout": "60s",
+    "maxInstances": 2,
+    "trigger": "https",
+    "updateTime": "2026-12-01T09:29:42.061Z",
+    "serviceAccountEmail": "petpal-platform@appspot.gserviceaccount.com",
+    "environmentVariableNames": [
+      "EVENTARC_CLOUD_EVENT_SOURCE",
+      "FIREBASE_CONFIG",
+      "GCLOUD_PROJECT",
+      "GEMINI_KEY"
+    ],
+    "secretEnvironmentVariables": [],
+    "labels": {
+      "deployment-tool": "cli-firebase",
+      "deployment-callable": "true",
+      "firebase-functions-hash": "bbecd6d6b8c7f6d9f472b309075d612a22c525ef"
+    }
+  }
+]

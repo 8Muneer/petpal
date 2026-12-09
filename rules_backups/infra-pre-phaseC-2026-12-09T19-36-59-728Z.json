@@ -1,0 +1,22 @@
+{
+  "firestore": {
+    "locationId": "nam5",
+    "type": "FIRESTORE_NATIVE",
+    "pointInTimeRecovery": "POINT_IN_TIME_RECOVERY_DISABLED",
+    "versionRetentionPeriod": "3600s",
+    "deleteProtection": "DELETE_PROTECTION_DISABLED"
+  },
+  "storageBucket": {
+    "error": "timeout"
+  },
+  "projectBuckets": {
+    "error": "timeout"
+  },
+  "schedulerJobs": [
+    {
+      "name": "firebase-schedule-expireStaleBookings-us-central1",
+      "schedule": "every 24 hours",
+      "state": "ENABLED"
+    }
+  ]
+}
