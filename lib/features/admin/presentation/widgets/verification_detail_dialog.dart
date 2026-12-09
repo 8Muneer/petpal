@@ -1,7 +1,8 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:petpal/core/theme/app_theme.dart';
@@ -55,8 +56,8 @@ class VerificationDetailDialog extends ConsumerWidget {
                     child: _DocumentPanel(
                       label: 'ID Document',
                       icon: Icons.badge_outlined,
-                      path: request.idPhotoStoragePath,
-                      legacyUrl: request.resolvedIdPhotoUrl,
+                      requestId: request.id,
+                      kind: 'id',
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -64,8 +65,8 @@ class VerificationDetailDialog extends ConsumerWidget {
                     child: _DocumentPanel(
                       label: 'Live Face',
                       icon: Icons.face_retouching_natural,
-                      path: request.selfieStoragePath,
-                      legacyUrl: request.resolvedSelfieUrl,
+                      requestId: request.id,
+                      kind: 'selfie',
                     ),
                   ),
                 ],
@@ -140,28 +141,38 @@ class VerificationDetailDialog extends ConsumerWidget {
   }
 }
 
-/// Verification images are read with an authenticated Storage request
-/// (PRIV-2) — storage.rules allow only the owner and admins — never through a
-/// permanent download URL. Cached per path while the dialog is open.
-final _verificationImageProvider =
-    FutureProvider.autoDispose.family<Uint8List?, String>((ref, path) {
-  return FirebaseStorage.instance.ref(path).getData(10 * 1024 * 1024);
+/// Verification images (PRIV-2) come only from the getVerificationImage
+/// Cloud Function (admin-only, audited). No client may read them from
+/// Storage: a signed-in Storage read would mint a bearer download URL.
+/// Returns null when the request has no such image. Cached per
+/// (request, image) while the dialog is open.
+final _verificationImageProvider = FutureProvider.autoDispose
+    .family<Uint8List?, ({String requestId, String kind})>((ref, key) async {
+  try {
+    final result = await FirebaseFunctions.instance
+        .httpsCallable('getVerificationImage')
+        .call<Map<String, dynamic>>({'requestId': key.requestId, 'kind': key.kind});
+    final data = result.data['data'];
+    return data is String ? base64Decode(data) : null;
+  } on FirebaseFunctionsException catch (e) {
+    if (e.code == 'not-found') return null;
+    rethrow;
+  }
 });
 
-/// A single labeled verification photo (ID document or live face). Prefers the
-/// Storage [path]; [legacyUrl] covers requests created before PRIV-2 until
-/// the migration converts them. Shows a placeholder when neither exists.
+/// A single labeled verification photo (ID document or live face). Shows a
+/// placeholder when the request has no such image.
 class _DocumentPanel extends ConsumerWidget {
   final String label;
   final IconData icon;
-  final String? path;
-  final String? legacyUrl;
+  final String requestId;
+  final String kind;
 
   const _DocumentPanel({
     required this.label,
     required this.icon,
-    required this.path,
-    required this.legacyUrl,
+    required this.requestId,
+    required this.kind,
   });
 
   static const _placeholder = Center(
@@ -188,25 +199,20 @@ class _DocumentPanel extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    Widget content = _placeholder;
     VoidCallback? onTap;
-    if (path != null) {
-      final bytes = ref.watch(_verificationImageProvider(path!));
-      content = bytes.when(
-        data: (b) => b == null ? _broken : Image.memory(b, fit: BoxFit.cover),
-        loading: () => _loading,
-        error: (_, __) => _broken,
-      );
-      final b = bytes.valueOrNull;
-      if (b != null) onTap = () => _showFullScreen(context, Image.memory(b, fit: BoxFit.contain));
-    } else if (legacyUrl != null) {
-      content = Image.network(
-        legacyUrl!,
-        fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) => _broken,
-        loadingBuilder: (context, child, progress) => progress == null ? child : _loading,
-      );
-      onTap = () => _showFullScreen(context, Image.network(legacyUrl!, fit: BoxFit.contain));
+    final bytes =
+        ref.watch(_verificationImageProvider((requestId: requestId, kind: kind)));
+    final Widget content = bytes.when(
+      data: (b) => b == null
+          ? _placeholder
+          : Image.memory(b,
+              fit: BoxFit.cover, errorBuilder: (_, __, ___) => _broken),
+      loading: () => _loading,
+      error: (_, __) => _broken,
+    );
+    final b = bytes.valueOrNull;
+    if (b != null) {
+      onTap = () => _showFullScreen(context, Image.memory(b, fit: BoxFit.contain));
     }
 
     return Column(

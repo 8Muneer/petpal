@@ -196,8 +196,16 @@ await check('[C] admin user directory can list private docs (collection group); 
 await check('[C] nobody deletes private details from the app (server-side deletion only)', async () => {
   await assertFails(deleteDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu/private/account')));
 });
-await check('[C] a user cannot delete their own profile doc directly (deleteAccount does it all)', async () => {
-  await assertFails(deleteDoc(doc(dbAs('newu', 'newu@x.test'), 'users/newu')));
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'users/legacyDel'), { name: 'L', role: 'petOwner' });
+  await setDoc(doc(context.firestore(), 'users/legacyAdm'), { name: 'A', role: 'admin' });
+});
+await check('[C] legacy builds: an owner may delete their own profile (the server finishes the rest)', async () => {
+  await assertFails(deleteDoc(doc(dbAs('mallory', 'm@x.test'), 'users/legacyDel')));
+  await assertSucceeds(deleteDoc(doc(dbAs('legacyDel', 'l@x.test'), 'users/legacyDel')));
+});
+await check('[C] ...but never an admin (that path must not remove the last admin)', async () => {
+  await assertFails(deleteDoc(doc(dbAs('legacyAdm', 'a@x.test'), 'users/legacyAdm')));
 });
 await check('[C] other users still read public profiles (names, photos, ratings)', async () => {
   await assertSucceeds(getDoc(doc(db('bob'), 'users/newu')));

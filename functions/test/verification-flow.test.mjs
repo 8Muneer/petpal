@@ -112,10 +112,13 @@ await check('admin sees both in the pending queue', async () => {
   if (!ids.includes(approveId) || !ids.includes(rejectId)) throw new Error(`queue: ${ids}`);
 });
 
-await check('admin can open both the ID photo and the live selfie', async () => {
-  const storage = admin.storage();
-  await assertSucceeds(getBytes(ref(storage, 'id_photos/provA')));
-  await assertSucceeds(getBytes(ref(storage, 'selfie_photos/provA')));
+await check('both photos are stored; no client reads them directly (admins use getVerificationImage)', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await getBytes(ref(ctx.storage(), 'id_photos/provA'));
+    await getBytes(ref(ctx.storage(), 'selfie_photos/provA'));
+  });
+  await assertFails(getBytes(ref(admin.storage(), 'id_photos/provA')));
+  await assertFails(getBytes(ref(admin.storage(), 'selfie_photos/provA')));
 });
 
 await check('another provider cannot view provider A\'s selfie or request', async () => {

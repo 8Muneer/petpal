@@ -101,14 +101,17 @@ await check('selfie must be an image', async () => {
   }));
 });
 
-await check('owner can read their own selfie', async () => {
+// Phase C (PRIV-2): no client reads verification photos — a signed-in read
+// would mint a bearer download token. Admins use getVerificationImage.
+await check('owner cannot read back their selfie from the app (no bearer token minted)', async () => {
   const storage = testEnv.authenticatedContext('provider1', {}).storage();
-  await assertSucceeds(getBytes(ref(storage, 'selfie_photos/provider1')));
+  await assertFails(getBytes(ref(storage, 'selfie_photos/provider1')));
 });
 
-await check('admin (role claim) can read a provider\'s selfie', async () => {
+await check('admin cannot read verification photos directly either (getVerificationImage only)', async () => {
   const storage = testEnv.authenticatedContext('admin1', { role: 'admin' }).storage();
-  await assertSucceeds(getBytes(ref(storage, 'selfie_photos/provider1')));
+  await assertFails(getBytes(ref(storage, 'selfie_photos/provider1')));
+  await assertFails(getBytes(ref(storage, 'id_photos/provider1')));
 });
 
 await check('other users cannot read a provider\'s selfie', async () => {

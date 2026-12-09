@@ -82,11 +82,18 @@ service cloud.firestore {
         (isAdmin() ||
          (!request.resource.data.diff(resource.data).addedKeys().hasAny(privateUserFields()) &&
           !request.resource.data.diff(resource.data).changedKeys().hasAny(privateUserFields())));
-      // Accounts are deleted only by the deleteAccount Cloud Function (Admin
-      // SDK), which removes every piece of the account consistently — a client
-      // deleting just this doc used to leave a signed-in account with no
-      // profile. Admin demo cleanup of mock users is unchanged.
-      allow delete: if request.auth != null && resource.data.isMock == true && isAdmin();
+      // Accounts are deleted by the deleteAccount Cloud Function (Admin SDK),
+      // which removes every piece of the account consistently. Admin demo
+      // cleanup of mock users is unchanged.
+      allow delete: if request.auth != null && (
+        (resource.data.isMock == true && isAdmin()) ||
+        // Older app builds delete an account from the client: posts, then
+        // this profile doc, then the sign-in. Allowing this step (it only
+        // removes the owner's own public profile) lets that flow finish
+        // instead of stopping half-way; onAuthUserDeleted then deletes the
+        // rest server-side. Never for admins, so this path can't remove the
+        // last admin. The current app uses the deleteAccount function only.
+        (request.auth.uid == userId && resource.data.get('role', '') != 'admin'));
 
       // Private account details (SEC-1): only the owner and admins can read
       // them; only the owner writes them, and only these keys. The email must
