@@ -1771,20 +1771,118 @@ exports.deleteAccount = functions
   });
 
 /**
- * Daily privacy maintenance (one scheduler job for both tasks):
- *  • PRIV-2 retention — purge verification images decided > 30 days ago;
- *  • PRIV-1 sweep — second pass over completed account deletions, removing
- *    anything a still-valid ID token wrote after the first pass.
- * Each task tolerates per-item failures, which are retried the next day.
+ * PRIV-1 account-deletion upkeep, hourly: finishes failed or interrupted
+ * deletions and runs the post-deletion sweep. Account deletion is only fully
+ * operational with this deployed. Separate from verification retention, so
+ * each can be deployed and disabled independently.
  */
-exports.dailyPrivacyMaintenance = functions
+exports.accountDeletionMaintenance = functions
+  .runWith({ timeoutSeconds: 540, memory: '512MB' })
+  .pubsub.schedule('every 60 minutes')
+  .timeZone('Asia/Jerusalem')
+  .onRun(async () => {
+    const r = await accounts.accountDeletionMaintenance();
+    console.log('[accountDeletionMaintenance]', JSON.stringify(r));
+    return null;
+  });
+
+/**
+ * PRIV-1 safety net: when a Firebase Auth account disappears by any other
+ * path (an older app build deleting the sign-in from the client, or the
+ * console), finish deleting the account's data.
+ */
+exports.onAuthUserDeleted = functions
+  .runWith({ timeoutSeconds: 540, memory: '512MB' })
+  .auth.user().onDelete(async (user) => {
+    const outcome = await accounts.cleanUpAfterAuthDeletion(user.uid);
+    console.log(`[onAuthUserDeleted] ${outcome}`);
+    return null;
+  });
+
+/**
+ * PRIV-2: admins view ID and selfie photos only through this function.
+ * storage.rules deny every client read of those folders (a signed-in Firebase
+ * read would mint a bearer download token), so the bytes are fetched here
+ * with the Admin SDK, which creates no token. Admin-only, rate limited, and
+ * every view is written to admin_audit.
+ */
+exports.getVerificationImage = functions
+  .runWith({ maxInstances: 5, timeoutSeconds: 60, memory: '256MB' })
+  .https.onCall(async (data, context) => {
+    if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
+    await protections.checkAppCheck(context, 'getVerificationImage');
+    const db = admin.firestore();
+    const caller = await db.collection('users').doc(context.auth.uid).get();
+    if (caller.data()?.role !== 'admin') {
+      throw new functions.https.HttpsError('permission-denied', 'Only an admin can view verification documents.');
+    }
+    await protections.consumeQuota(context.auth.uid, 'getVerificationImage');
+    const requestId = data && typeof data.requestId === 'string' ? data.requestId : '';
+    const kind = data && data.kind;
+    if (!requestId || !['id', 'selfie'].includes(kind)) {
+      throw new functions.https.HttpsError('invalid-argument', 'requestId and kind (id|selfie) are required.');
+    }
+    const reqSnap = await db.collection('verification_requests').doc(requestId).get();
+    if (!reqSnap.exists) throw new functions.https.HttpsError('not-found', 'Request not found.');
+    const request = reqSnap.data();
+    if (request.documentsPurgedAt) {
+      throw new functions.https.HttpsError('not-found', 'Documents were deleted.', { reason: 'documents_purged' });
+    }
+    const path = accounts.verificationImagePath(request, kind);
+    const file = path && admin.storage().bucket().file(path);
+    const [exists] = file ? await file.exists() : [false];
+    if (!exists) throw new functions.https.HttpsError('not-found', 'Image not found.', { reason: 'image_missing' });
+    const [meta] = await file.getMetadata();
+    if (Number(meta.size || 0) > 10 * 1024 * 1024) {
+      throw new functions.https.HttpsError('failed-precondition', 'Image too large.', { reason: 'image_unusable' });
+    }
+    const [bytes] = await file.download();
+    await db.collection('admin_audit').add({
+      action: 'view_verification_document',
+      actorUid: context.auth.uid,
+      targetUid: request.userId,
+      requestId,
+      kind,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return { contentType: meta.contentType || 'image/jpeg', data: bytes.toString('base64') };
+  });
+
+/**
+ * PRIV-2: Firebase adds a bearer download token to every client upload. For
+ * ID and selfie photos it is removed right away, so no URL can open them;
+ * only the owner and admins can read them, signed in, through storage.rules.
+ */
+exports.onVerificationUpload = functions
+  .runWith({ timeoutSeconds: 60, memory: '256MB' })
+  .storage.object().onFinalize(async (object) => {
+    if (!accounts.isVerificationImagePath(object.name)) return null;
+    if (!(object.metadata && object.metadata.firebaseStorageDownloadTokens)) return null;
+    try {
+      await accounts.rewriteWithoutDownloadTokens(admin.storage().bucket(object.bucket).file(object.name));
+    } catch (err) {
+      // A newer upload replaced it; that upload's own trigger handles it.
+      if (err.code !== 'changed_during_rewrite') throw err;
+    }
+    return null;
+  });
+
+/**
+ * PRIV-2 retention (30 days after a decision). Deployed separately and OFF by
+ * default: it deletes nothing unless system/privacy.verificationPurgeEnabled
+ * is true, which the owner switches on after approving the retention policy.
+ */
+exports.purgeVerificationDocuments = functions
   .runWith({ timeoutSeconds: 540, memory: '512MB' })
   .pubsub.schedule('every 24 hours')
   .timeZone('Asia/Jerusalem')
   .onRun(async () => {
-    const purge = await accounts.purgeVerificationDocuments();
-    const sweep = await accounts.sweepDeletedAccounts();
-    console.log(`[dailyPrivacyMaintenance] verification purged ${purge.purged} (failed ${purge.failed}); ` +
-      `deletions swept ${sweep.swept} (failed ${sweep.failed})`);
+    const flag = await admin.firestore().doc('system/privacy').get();
+    if (!(flag.exists && flag.data().verificationPurgeEnabled === true)) {
+      console.log('[purgeVerificationDocuments] disabled (system/privacy.verificationPurgeEnabled != true)');
+      return null;
+    }
+    const r = await accounts.purgeVerificationDocuments();
+    console.log(`[purgeVerificationDocuments] purged ${r.purged} (failed ${r.failed})`);
     return null;
   });

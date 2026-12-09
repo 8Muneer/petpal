@@ -374,10 +374,163 @@ async function sweepDeletedAccounts(now = Date.now()) {
   return { swept, failed };
 }
 
+/** Automatic retries of a failed deletion before it is flagged for an admin. */
+const MAX_AUTOMATIC_ATTEMPTS = 12;
+
+/**
+ * Account-deletion upkeep (runs hourly, independent of the verification
+ * photo retention job). Deletion depends on it:
+ *  • finishes deletions that failed or whose run died (lease expired) —
+ *    the user already confirmed with their password, so their request is
+ *    completed without asking again; a last-admin refusal stops retrying;
+ *  • the post-deletion sweep (see sweepDeletedAccounts).
+ */
+async function accountDeletionMaintenance(now = Date.now()) {
+  const jobs = db().collection('account_deletions');
+  const result = { retried: 0, completed: 0, blocked: 0, needsAttention: 0, swept: 0, sweepFailed: 0 };
+  const failed = await jobs.where('status', '==', 'failed').limit(50).get();
+  const running = await jobs.where('status', '==', 'in_progress').limit(50).get();
+  const stale = running.docs.filter((d) => {
+    const t = d.data().lastAttemptAt;
+    return !t || !t.toMillis || now - t.toMillis() >= DELETION_LEASE_MS;
+  });
+  for (const doc of [...failed.docs, ...stale]) {
+    if ((doc.data().attempts || 0) >= MAX_AUTOMATIC_ATTEMPTS) {
+      await doc.ref.update({ status: 'needs_attention' });
+      result.needsAttention++;
+      continue;
+    }
+    result.retried++;
+    try {
+      await deleteAccountForUser(doc.id, now);
+      result.completed++;
+    } catch (err) {
+      if (err.code === 'last_admin') {
+        // Nothing was deleted; needs another admin first. Stop retrying.
+        await doc.ref.update({ status: 'blocked_last_admin' });
+        result.blocked++;
+      } else {
+        console.error('[accountDeletionMaintenance] retry failed:', protections.sanitize(err, 120));
+      }
+    }
+  }
+  const sweep = await sweepDeletedAccounts(now);
+  result.swept = sweep.swept;
+  result.sweepFailed = sweep.failed;
+  return result;
+}
+
+/**
+ * The Firebase Auth account is already gone — deleted by an older app build
+ * (which deleted the sign-in directly from the client) or from the console.
+ * Finish the data deletion so nothing is left half-deleted. Skipped when
+ * deleteAccount itself is running or has finished (it deletes Auth too).
+ */
+async function cleanUpAfterAuthDeletion(uid, now = Date.now()) {
+  const jobRef = db().collection('account_deletions').doc(uid);
+  const job = (await jobRef.get()).data();
+  if (job) {
+    const last = job.lastAttemptAt && job.lastAttemptAt.toMillis ? job.lastAttemptAt.toMillis() : 0;
+    if (job.status === 'completed') return 'skipped';
+    if (job.status === 'in_progress' && now - last < DELETION_LEASE_MS) return 'skipped';
+  }
+  await jobRef.set({
+    status: 'in_progress',
+    source: 'auth_deleted',
+    startedAt: (job && job.startedAt) || admin.firestore.Timestamp.fromMillis(now),
+    lastAttemptAt: admin.firestore.Timestamp.fromMillis(now),
+    attempts: FieldValue.increment(1),
+    expireAt: admin.firestore.Timestamp.fromMillis(now + 90 * 86_400_000),
+  }, { merge: true });
+  try {
+    const steps = await deleteAccountData(uid);
+    await jobRef.set({
+      status: 'completed', completedAt: admin.firestore.Timestamp.fromMillis(now), steps, swept: false,
+    }, { merge: true });
+    return 'completed';
+  } catch (err) {
+    // accountDeletionMaintenance retries it.
+    await jobRef.set({
+      status: 'failed', failedAt: FieldValue.serverTimestamp(), error: protections.sanitize(err, 160),
+    }, { merge: true }).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * PRIV-2: replaces a verification image with an identical copy that has no
+ * Firebase download token, so no bearer URL for it exists. Same bytes and
+ * content type; the tokensRevokedAt marker makes repeat calls no-ops.
+ * Returns 'revoked' | 'none' (no token, or already done). Throws
+ * code 'changed_during_rewrite' if the file was replaced meanwhile; the
+ * ifGenerationMatch precondition makes that atomic on Cloud Storage (the
+ * local emulator ignores preconditions, hence the explicit check too).
+ */
+async function rewriteWithoutDownloadTokens(file) {
+  const [meta] = await file.getMetadata();
+  const custom = meta.metadata || {};
+  // Decided by the token itself, not by the marker: a signed-in Firebase read
+  // can mint a new token on a file that was cleaned before.
+  if (!custom.firebaseStorageDownloadTokens) return 'none';
+  const [bytes] = await file.download();
+  const [current] = await file.getMetadata();
+  if (String(current.generation) !== String(meta.generation)) {
+    const changed = new Error('file changed during rewrite');
+    changed.code = 'changed_during_rewrite';
+    throw changed;
+  }
+  await file.save(bytes, {
+    resumable: false,
+    preconditionOpts: { ifGenerationMatch: meta.generation },
+    metadata: {
+      contentType: meta.contentType || 'image/jpeg',
+      metadata: { tokensRevokedAt: new Date().toISOString() },
+    },
+  });
+  return 'revoked';
+}
+
+/**
+ * The Storage path of a verification request's ID ('id') or selfie
+ * ('selfie') image, or null. Whatever the request records (path, legacy URL,
+ * documents[]), the result is only ever id_photos/{owner} or
+ * selfie_photos/{owner} for the request's own user, so a request can't be
+ * used to read any other file.
+ */
+function verificationImagePath(request, kind) {
+  if (!request || typeof request.userId !== 'string' || !request.userId || request.documentsPurgedAt) return null;
+  const folder = kind === 'id' ? 'id_photos' : kind === 'selfie' ? 'selfie_photos' : null;
+  if (!folder) return null;
+  const expected = `${folder}/${request.userId}`;
+  const docs = Array.isArray(request.documents) ? request.documents : [];
+  const candidates = kind === 'id'
+    ? [request.idPhotoPath, request.idPhotoUrl, docs[0]]
+    : [request.selfiePath, request.selfieUrl, docs[1]];
+  for (const c of candidates) {
+    if (typeof c !== 'string' || !c) continue;
+    const p = c.startsWith('http') ? storagePathFromUrl(c) : c;
+    if (p === expected) return expected;
+  }
+  // Requests store paths in a fixed layout; fall back to it when the
+  // request predates typed fields.
+  return expected;
+}
+
+/** Verification image paths: id_photos/{uid} and selfie_photos/{uid}. */
+function isVerificationImagePath(name) {
+  return typeof name === 'string' && /^(id_photos|selfie_photos)\/[^/]+$/.test(name);
+}
+
 module.exports = {
   deleteAccountForUser,
+  accountDeletionMaintenance,
+  cleanUpAfterAuthDeletion,
+  rewriteWithoutDownloadTokens,
+  isVerificationImagePath,
+  verificationImagePath,
   purgeVerificationDocuments,
   sweepDeletedAccounts,
+  MAX_AUTOMATIC_ATTEMPTS,
   secondsSinceSignIn,
   isLastRealAdmin,
   storagePathFromUrl,
