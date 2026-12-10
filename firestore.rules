@@ -79,6 +79,11 @@ service cloud.firestore {
          request.resource.data.isVerified == false) &&
         (isAdmin() ||
          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isActive', 'isMock'])) &&
+        // An admin profile's demo flag never changes: marking a real admin as
+        // demo would let any admin delete them through the demo-cleanup path
+        // below, skipping setUserRole's audit and last-admin check.
+        (resource.data.get('role', '') != 'admin' ||
+         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isMock'])) &&
         (isAdmin() ||
          (!request.resource.data.diff(resource.data).addedKeys().hasAny(privateUserFields()) &&
           !request.resource.data.diff(resource.data).changedKeys().hasAny(privateUserFields())));

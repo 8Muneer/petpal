@@ -207,6 +207,21 @@ await check('[C] legacy builds: an owner may delete their own profile (the serve
 await check('[C] ...but never an admin (that path must not remove the last admin)', async () => {
   await assertFails(deleteDoc(doc(dbAs('legacyAdm', 'a@x.test'), 'users/legacyAdm')));
 });
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'users/mockAdm'), { name: 'M', role: 'admin', isMock: true });
+  await setDoc(doc(context.firestore(), 'users/plainUser'), { name: 'P', role: 'petOwner' });
+});
+await check('[C] no admin can mark a real admin (or themselves) as demo data to delete them', async () => {
+  await assertFails(updateDoc(doc(db('admin1'), 'users/legacyAdm'), { isMock: true }));
+  await assertFails(updateDoc(doc(dbAs('legacyAdm', 'a@x.test'), 'users/legacyAdm'), { isMock: true }));
+  await assertFails(deleteDoc(doc(db('admin1'), 'users/legacyAdm')));
+  // A demo admin stays demo (can't be turned into a counted real admin).
+  await assertFails(updateDoc(doc(db('admin1'), 'users/mockAdm'), { isMock: false }));
+});
+await check('[C] demo cleanup still works: admins delete demo admins and flag non-admin users', async () => {
+  await assertSucceeds(updateDoc(doc(db('admin1'), 'users/plainUser'), { isMock: true }));
+  await assertSucceeds(deleteDoc(doc(db('admin1'), 'users/mockAdm')));
+});
 await check('[C] other users still read public profiles (names, photos, ratings)', async () => {
   await assertSucceeds(getDoc(doc(db('bob'), 'users/newu')));
 });
