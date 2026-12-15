@@ -1,0 +1,70 @@
+{
+  "mode": "APPLY",
+  "project": "petpal-platform",
+  "users": {
+    "scanned": 42,
+    "demoProfiles": 28,
+    "toMigrate": 42,
+    "migrated": 42,
+    "privateDocsToCreate": 42,
+    "publicFieldsToRemove": 117,
+    "publicFieldCounts": {
+      "email": 42,
+      "phone": 35,
+      "location": 31,
+      "fcmTokens": 9
+    },
+    "valuesToCopy": {
+      "email": 42,
+      "phone": 35,
+      "location": 31
+    },
+    "valuesKeptFromPrivateDoc": {},
+    "publicPrivateMismatch": {},
+    "malformed": {}
+  },
+  "verification": {
+    "scanned": 3,
+    "byStatus": {
+      "approved": 2,
+      "rejected": 1
+    },
+    "toMigrate": 3,
+    "migrated": 3,
+    "withoutFiles": 0,
+    "alreadyPurged": 0,
+    "decidedOlderThanRetention": 2,
+    "malformed": {},
+    "blockers": {}
+  },
+  "files": {
+    "scanned": 6,
+    "toRevoke": 6,
+    "revoked": 6,
+    "alreadyRevoked": 0,
+    "withoutTokens": 0,
+    "withoutAnyRequest": 2,
+    "bytesToRewrite": 1170750
+  },
+  "ops": {
+    "firestoreReads": 88,
+    "firestoreWrites": 87,
+    "storageListCalls": 2,
+    "storageMetadataReads": 12,
+    "storageDownloads": 6,
+    "storageUploads": 6
+  },
+  "errors": 0,
+  "errorCodes": {},
+  "usersScanned": 42,
+  "usersToMigrate": 42,
+  "usersMigrated": 42,
+  "requestsScanned": 3,
+  "requestsToMigrate": 3,
+  "requestsMigrated": 3,
+  "requestsWithoutFiles": 0,
+  "verificationFilesScanned": 6,
+  "tokensToRevoke": 6,
+  "tokensRevoked": 6,
+  "durationSeconds": 77
+}

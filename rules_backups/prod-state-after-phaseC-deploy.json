@@ -1,0 +1,179 @@
+{
+  "takenAt": "2026-12-10T14:07:13.860Z",
+  "functions": [
+    {
+      "name": "acceptServiceApplication",
+      "versionId": "5",
+      "updateTime": "2026-12-01T09:29:38.743Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "accountDeletionMaintenance",
+      "versionId": "1",
+      "updateTime": "2026-12-10T02:55:37.887975736Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "checkProviderAvailability",
+      "versionId": "4",
+      "updateTime": "2026-12-01T09:12:35.181Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "compareLostFoundPair",
+      "versionId": "9",
+      "updateTime": "2026-12-01T09:12:47.590Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "deleteAccount",
+      "versionId": "1",
+      "updateTime": "2026-12-10T02:55:30.460145198Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "expireStaleBookings",
+      "versionId": "5",
+      "updateTime": "2026-07-11T15:52:09.097Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "getVerificationImage",
+      "versionId": "1",
+      "updateTime": "2026-12-10T02:55:31.227081646Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onAuthUserDeleted",
+      "versionId": "1",
+      "updateTime": "2026-12-10T02:55:37.847769286Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onBookingCreate",
+      "versionId": "10",
+      "updateTime": "2026-07-11T15:52:09.686Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onBookingStatusChange",
+      "versionId": "11",
+      "updateTime": "2026-07-11T15:52:08.108Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onCommentCreate",
+      "versionId": "1",
+      "updateTime": "2026-11-30T15:42:16.504261023Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onCommentDelete",
+      "versionId": "1",
+      "updateTime": "2026-11-30T15:42:20.608691411Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onLostFoundCreate",
+      "versionId": "11",
+      "updateTime": "2026-12-01T09:12:43.718Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onMessageCreate",
+      "versionId": "11",
+      "updateTime": "2026-12-10T02:55:32.023Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onPostDelete",
+      "versionId": "10",
+      "updateTime": "2026-07-11T15:52:08.917Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onReviewWrite",
+      "versionId": "10",
+      "updateTime": "2026-07-11T15:52:07.132Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onVerificationUpload",
+      "versionId": "2",
+      "updateTime": "2026-12-10T02:57:54.937Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "rerunLostFoundMatching",
+      "versionId": "9",
+      "updateTime": "2026-12-01T09:12:45.919Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "seedMockAdmins",
+      "versionId": "12",
+      "updateTime": "2026-12-10T02:55:32.540Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "setUserRole",
+      "versionId": "11",
+      "updateTime": "2026-12-10T02:55:42.179Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "triageReport",
+      "versionId": "4",
+      "updateTime": "2026-12-01T09:12:48.686Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    }
+  ],
+  "systemSecurity": "HTTP 404 NOT_FOUND",
+  "systemPrivacy": "HTTP 404 NOT_FOUND",
+  "appCheckServices": "HTTP 403 PERMISSION_DENIED",
+  "rulesReleases": [
+    {
+      "name": "cloud.firestore",
+      "ruleset": "8ebd3e48-9dcb-492c-912e-4c4d14bba136",
+      "updateTime": "2026-12-10T02:59:16.552797Z"
+    },
+    {
+      "name": "firebase.storage/petpal-platform.firebasestorage.app",
+      "ruleset": "1617e439-bb68-4ced-8492-783e94bb35d9",
+      "updateTime": "2026-12-10T02:59:15.478577Z"
+    }
+  ],
+  "schedulerJobs": [
+    {
+      "name": "firebase-schedule-accountDeletionMaintenance-us-central1",
+      "schedule": "every 60 minutes",
+      "state": "ENABLED"
+    },
+    {
+      "name": "firebase-schedule-expireStaleBookings-us-central1",
+      "schedule": "every 24 hours",
+      "state": "ENABLED"
+    }
+  ]
+}

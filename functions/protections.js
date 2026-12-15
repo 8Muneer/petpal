@@ -40,7 +40,9 @@ const LIMITS = {
   checkProviderAvailability: { perDay: 300, perMinute: 30, units: 0 },
   acceptServiceApplication:  { perDay: 100, perMinute: 10, units: 0 },
   setUserRole:               { perDay: 100, perMinute: 20, units: 0 },
+  getVerificationImage:      { perDay: 400, perMinute: 40, units: 0 },
   seedMockAdmins:            { perDay: 20,  perMinute: 5,  units: 0 },
+  deleteAccount:             { perDay: 5,   perMinute: 2,  units: 0 },
 };
 
 /**

@@ -3,6 +3,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'package:petpal/core/constants/app_constants.dart';
+import 'package:petpal/core/legal/legal_document_screen.dart';
+import 'package:petpal/core/legal/legal_documents.dart';
 import 'package:petpal/features/auth/presentation/screens/onboarding_screen.dart';
 import 'package:petpal/features/auth/presentation/screens/login_screen.dart';
 import 'package:petpal/features/auth/presentation/screens/signup_screen.dart';
@@ -107,6 +109,21 @@ class AppRouter {
       GoRoute(
         path: '/profile/privacy',
         builder: (context, state) => const PrivacyScreen(),
+      ),
+      // STORE-1: public — linked from signup, before there is an account.
+      GoRoute(
+        path: LegalDocuments.termsRoute,
+        builder: (context, state) => const LegalDocumentScreen(
+          title: 'תנאי שימוש',
+          assetPath: LegalDocuments.termsAsset,
+        ),
+      ),
+      GoRoute(
+        path: LegalDocuments.privacyRoute,
+        builder: (context, state) => const LegalDocumentScreen(
+          title: 'מדיניות פרטיות',
+          assetPath: LegalDocuments.privacyAsset,
+        ),
       ),
       GoRoute(
         path: '/feed',

@@ -13,6 +13,13 @@ class VerificationRequest {
   // untyped `documents` list, so both fall back to it below.
   final String? idPhotoUrl;
   final String? selfieUrl;
+  // PRIV-2: Storage paths (no permanent download URLs). The images are read
+  // with an authenticated Storage request that storage.rules limit to the
+  // owner and admins.
+  final String? idPhotoPath;
+  final String? selfiePath;
+  // Set when the retention job deleted the images after the decision.
+  final DateTime? documentsPurgedAt;
   final String? notes;
   final String? reviewedBy;
   final DateTime requestedAt;
@@ -26,11 +33,26 @@ class VerificationRequest {
     this.documents = const [],
     this.idPhotoUrl,
     this.selfieUrl,
+    this.idPhotoPath,
+    this.selfiePath,
+    this.documentsPurgedAt,
     this.notes,
     this.reviewedBy,
     required this.requestedAt,
     this.resolvedAt,
   });
+
+  static bool _isUrl(String s) => s.startsWith('http');
+
+  /// Storage path of the ID image, or null (legacy URL-only request / purged).
+  String? get idPhotoStoragePath => idPhotoPath ??
+      (documents.isNotEmpty && !_isUrl(documents.first) ? documents.first : null);
+
+  /// Storage path of the live selfie, or null.
+  String? get selfieStoragePath => selfiePath ??
+      (documents.length > 1 && !_isUrl(documents[1]) ? documents[1] : null);
+
+  bool get documentsPurged => documentsPurgedAt != null;
 
   /// The denormalized name, or null if this request predates the field.
   String? get resolvedUserName {
@@ -40,8 +62,8 @@ class VerificationRequest {
 
   /// The ID document photo. Falls back to the first `documents` entry for
   /// requests created before the typed fields existed.
-  String? get resolvedIdPhotoUrl =>
-      idPhotoUrl ?? (documents.isNotEmpty ? documents.first : null);
+  String? get resolvedIdPhotoUrl => idPhotoUrl ??
+      (documents.isNotEmpty && _isUrl(documents.first) ? documents.first : null);
 
   /// The live face photo. Only present on requests created with the
   /// second verification layer.
@@ -57,6 +79,9 @@ class VerificationRequest {
       documents: List<String>.from(data['documents'] ?? []),
       idPhotoUrl: data['idPhotoUrl'],
       selfieUrl: data['selfieUrl'],
+      idPhotoPath: data['idPhotoPath'],
+      selfiePath: data['selfiePath'],
+      documentsPurgedAt: (data['documentsPurgedAt'] as Timestamp?)?.toDate(),
       notes: data['notes'],
       reviewedBy: data['reviewedBy'],
       requestedAt: (data['requestedAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
@@ -72,6 +97,8 @@ class VerificationRequest {
       'documents': documents,
       if (idPhotoUrl != null) 'idPhotoUrl': idPhotoUrl,
       if (selfieUrl != null) 'selfieUrl': selfieUrl,
+      if (idPhotoPath != null) 'idPhotoPath': idPhotoPath,
+      if (selfiePath != null) 'selfiePath': selfiePath,
       'notes': notes,
       'reviewedBy': reviewedBy,
       'requestedAt': Timestamp.fromDate(requestedAt),

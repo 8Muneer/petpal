@@ -4,6 +4,10 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:petpal/features/auth/domain/enums/user_role.dart';
 
 class SeedService {
+  /// users/{uid}/private/account — where contact details live (SEC-1).
+  DocumentReference<Map<String, dynamic>> _privateAccount(String uid) =>
+      _firestore.collection('users').doc(uid).collection('private').doc('account');
+
   final FirebaseFirestore _firestore;
 
   SeedService({required FirebaseFirestore firestore}) : _firestore = firestore;
@@ -657,20 +661,23 @@ class SeedService {
       final photoUrl = _providerPhoto(i);
       final area = profile['area'] as String;
 
+      // SEC-1: contact details go to the private account doc, like real users.
       batch.set(_firestore.collection('users').doc(pid), {
         'uid': pid,
         'name': name,
-        'email': 'provider$i@demo.petpal.com',
-        'phone': '050-200${i.toString().padLeft(4, '0')}',
         'photoUrl': photoUrl,
         'bio': profile['bio'],
-        'location': area,
         'role': UserRole.serviceProvider.firestoreValue,
         'isVerified': profile['isVerified'],
         'rating': profile['rating'],
         'totalReviews': profile['reviewCount'],
         'isMock': true,
         'createdAt': FieldValue.serverTimestamp(),
+      });
+      batch.set(_privateAccount(pid), {
+        'email': 'provider$i@demo.petpal.com',
+        'phone': '050-200${i.toString().padLeft(4, '0')}',
+        'location': area,
       });
 
       if (profile['offersWalk'] == true) {
@@ -731,13 +738,15 @@ class SeedService {
       batch.set(_firestore.collection('users').doc(oid), {
         'uid': oid,
         'name': name,
-        'email': 'owner$i@demo.petpal.com',
-        'phone': '050-300${i.toString().padLeft(4, '0')}',
-        'location': area,
         'bio': 'תושב $area, אוהב בעלי חיים ומטייל איתם באזור.',
         'role': UserRole.petOwner.firestoreValue,
         'isMock': true,
         'createdAt': FieldValue.serverTimestamp(),
+      });
+      batch.set(_privateAccount(oid), {
+        'email': 'owner$i@demo.petpal.com',
+        'phone': '050-300${i.toString().padLeft(4, '0')}',
+        'location': area,
       });
 
       final numPets = i % 3 == 0 ? 2 : 1;
@@ -1103,10 +1112,11 @@ class SeedService {
 
       final batch = _firestore.batch();
       for (final doc in snapshot.docs) {
-        // Double check email pattern for users
         if (collection == 'users') {
-          final email = doc.data()['email']?.toString() ?? '';
-          if (!email.endsWith('@demo.petpal.com')) continue;
+          // Double check: only profiles created by the seeders (seed_* ids).
+          if (!doc.id.startsWith('seed_')) continue;
+          // Private account doc first — its rule checks the profile is a demo one.
+          await _privateAccount(doc.id).delete();
         }
         batch.delete(doc.reference);
       }

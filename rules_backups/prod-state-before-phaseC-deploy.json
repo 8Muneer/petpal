@@ -1,0 +1,139 @@
+{
+  "takenAt": "2026-12-10T02:21:13.758Z",
+  "functions": [
+    {
+      "name": "acceptServiceApplication",
+      "versionId": "5",
+      "updateTime": "2026-12-01T09:29:38.743Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "checkProviderAvailability",
+      "versionId": "4",
+      "updateTime": "2026-12-01T09:12:35.181Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "compareLostFoundPair",
+      "versionId": "9",
+      "updateTime": "2026-12-01T09:12:47.590Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "expireStaleBookings",
+      "versionId": "5",
+      "updateTime": "2026-07-11T15:52:09.097Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onBookingCreate",
+      "versionId": "10",
+      "updateTime": "2026-07-11T15:52:09.686Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onBookingStatusChange",
+      "versionId": "11",
+      "updateTime": "2026-07-11T15:52:08.108Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onCommentCreate",
+      "versionId": "1",
+      "updateTime": "2026-11-30T15:42:16.504261023Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onCommentDelete",
+      "versionId": "1",
+      "updateTime": "2026-11-30T15:42:20.608691411Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onLostFoundCreate",
+      "versionId": "11",
+      "updateTime": "2026-12-01T09:12:43.718Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onMessageCreate",
+      "versionId": "10",
+      "updateTime": "2026-07-11T15:52:08.731Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onPostDelete",
+      "versionId": "10",
+      "updateTime": "2026-07-11T15:52:08.917Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "onReviewWrite",
+      "versionId": "10",
+      "updateTime": "2026-07-11T15:52:07.132Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "rerunLostFoundMatching",
+      "versionId": "9",
+      "updateTime": "2026-12-01T09:12:45.919Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "seedMockAdmins",
+      "versionId": "11",
+      "updateTime": "2026-12-01T09:29:42.061Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "setUserRole",
+      "versionId": "10",
+      "updateTime": "2026-12-01T09:29:48.817Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    },
+    {
+      "name": "triageReport",
+      "versionId": "4",
+      "updateTime": "2026-12-01T09:12:48.686Z",
+      "status": "ACTIVE",
+      "runtime": "nodejs22"
+    }
+  ],
+  "systemSecurity": "HTTP 404 NOT_FOUND",
+  "systemPrivacy": "HTTP 404 NOT_FOUND",
+  "appCheckServices": "HTTP 403 PERMISSION_DENIED",
+  "rulesReleases": [
+    {
+      "name": "cloud.firestore",
+      "ruleset": "413d013b-86d0-45da-bf46-41003b2d36bb",
+      "updateTime": "2026-12-01T09:04:37.838953Z"
+    },
+    {
+      "name": "firebase.storage/petpal-platform.firebasestorage.app",
+      "ruleset": "753e6150-52ec-47ff-b3d7-b178ffe68d89",
+      "updateTime": "2026-11-30T15:43:24.207955Z"
+    }
+  ],
+  "schedulerJobs": [
+    {
+      "name": "firebase-schedule-expireStaleBookings-us-central1",
+      "schedule": "every 24 hours",
+      "state": "ENABLED"
+    }
+  ]
+}

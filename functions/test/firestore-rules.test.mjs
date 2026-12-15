@@ -236,11 +236,15 @@ await check('provider cannot sign up already verified', async () => {
 });
 
 await check('signup payload (isVerified: false, merge) still works', async () => {
-  const db = testEnv.authenticatedContext('provider4').firestore();
+  // Phase C (SEC-1): email/phone go to the private account doc, not the public profile.
+  const db = testEnv.authenticatedContext('provider4', { email: 'n@x.com' }).firestore();
   await assertSucceeds(setDoc(doc(db, 'users/provider4'), {
-    uid: 'provider4', name: 'Noa', email: 'n@x.com', phone: '050',
+    uid: 'provider4', name: 'Noa',
     role: 'serviceProvider', isVerified: false,
     createdAt: new Date(), updatedAt: new Date(),
+  }, { merge: true }));
+  await assertSucceeds(setDoc(doc(db, 'users/provider4/private/account'), {
+    email: 'n@x.com', phone: '050', createdAt: new Date(),
   }, { merge: true }));
 });
 
