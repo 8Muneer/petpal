@@ -39,8 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: node scripts/ci/check-release-config.mjs
@@ -50,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - uses: subosito/flutter-action@v2
@@ -85,18 +85,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: functions/package-lock.json
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
       - name: Cache emulator binaries
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/firebase/emulators
           key: firebase-emulators-${{ env.FIREBASE_TOOLS_VERSION }}
@@ -109,15 +109,29 @@ jobs:
         # Phase A–D rules, Storage, verification, abuse/cost, privacy and
         # trust-and-safety suites, plus the isolation-guard self-test.
         working-directory: functions
-        run: npm test
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee "$RUNNER_TEMP/functions-test.log"
+      - name: Summarize failing tests
+        # Job logs need repository admin rights to download; annotations are
+        # visible to anyone who can see the run.
+        if: failure()
+        run: |
+          log="$RUNNER_TEMP/functions-test.log"
+          [ -f "$log" ] || exit 0
+          sed -e 's/\x1b\[[0-9;]*m//g' "$log" \
+            | grep -E -B2 -A6 'FAIL|not ok|Error|exited unsuccessfully|npm error|ERR!' \
+            | head -n 80 > "$RUNNER_TEMP/failures.txt" || true
+          msg=$(sed -e 's/%/%25/g' "$RUNNER_TEMP/failures.txt" | awk 'BEGIN{ORS="%0A"} {print}')
+          echo "::error title=Emulator suites failed::${msg:-see the job log}"
 
   android:
     name: Android release build
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -138,8 +152,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
       - uses: subosito/flutter-action@v2
