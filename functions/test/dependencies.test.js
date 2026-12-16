@@ -39,7 +39,7 @@ async function ok(name, fn) {
   });
 
   await ok('firebase-functions v1 API is available', () => {
-    const functions = require('firebase-functions');
+    const functions = require('firebase-functions/v1');
     assert.strictEqual(typeof functions.https.onCall, 'function');
     assert.strictEqual(typeof functions.firestore.document, 'function');
     assert.strictEqual(typeof functions.pubsub.schedule, 'function');
