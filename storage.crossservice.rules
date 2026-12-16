@@ -1,9 +1,10 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  PREPARED, NOT DEPLOYED. Cross-service variant of storage.rules that closes
-//  the up-to-1-hour Storage upload window after a suspension (Phase D review).
-//  Deploy only after the owner approves the IAM grant documented in the Phase
-//  D review doc; then point firebase.json "storage.rules" at this file (or
-//  copy it over storage.rules). Tested by functions/test/phase-d-review.test.mjs.
+//  DEPLOYED (Phase D rollout, 2026-12-16). Cross-service variant of storage.rules
+//  that closes the up-to-1-hour Storage upload window after a suspension.
+//  firebase.json "storage.rules" points here. Requires the Firebase Storage
+//  service agent to hold roles/firebaserules.firestoreServiceAgent; to roll
+//  back, point firebase.json at storage.rules (claim only) and deploy it
+//  BEFORE removing that role. Tested by functions/test/phase-d-review-rules.test.mjs.
 // ─────────────────────────────────────────────────────────────────────────────
 rules_version = '2';
 service firebase.storage {
