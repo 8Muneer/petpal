@@ -9,7 +9,7 @@
     "test:rules": "cd .. && firebase emulators:exec --only firestore,auth \"node functions/test/firestore-rules.test.mjs\"",
     "test:storage": "cd .. && firebase emulators:exec --only storage \"node functions/test/storage-rules.test.mjs\"",
     "test:functions": "cd .. && firebase emulators:exec --only firestore,auth \"node functions/test/cloud-functions.test.js\"",
-    "test": "npm run test:rules && npm run test:storage && npm run test:flow && npm run test:phasea && npm run test:functions && npm run test:phaseb && npm run test:phaseb-final && npm run test:phasec && npm run test:phasec-rollout && npm run test:phased-rules && npm run test:phased",
+    "test": "npm run test:rules && npm run test:storage && npm run test:flow && npm run test:phasea && npm run test:functions && npm run test:phaseb && npm run test:phaseb-final && npm run test:phasec && npm run test:phasec-rollout && npm run test:phased-rules && npm run test:phased && npm run test:phased-review-rules && npm run test:phased-review",
     "test:flow": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/verification-flow.test.mjs\"",
     "test:phasea": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-a-security.test.mjs\"",
     "test:phaseb": "cd .. && firebase emulators:exec --only firestore,auth \"node functions/test/phase-b-protections.test.js\"",
@@ -17,7 +17,9 @@
     "test:phasec": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-c.test.js\"",
     "test:phasec-rollout": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-c-rollout.test.js\"",
     "test:phased-rules": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-d-rules.test.mjs\"",
-    "test:phased": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-d.test.js\""
+    "test:phased": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-d.test.js\"",
+    "test:phased-review": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-d-review.test.js\"",
+    "test:phased-review-rules": "cd .. && firebase emulators:exec --only firestore,auth,storage \"node functions/test/phase-d-review-rules.test.mjs\""
   },
   "engines": {
     "node": "22"

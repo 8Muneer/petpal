@@ -12,6 +12,7 @@ process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
 process.env.FIREBASE_STORAGE_EMULATOR_HOST = '127.0.0.1:9199';
 process.env.STORAGE_EMULATOR_HOST = 'http://127.0.0.1:9199';
 process.env.GCLOUD_PROJECT = 'petpal-platform';
+process.env.MESSAGE_SCRUB_RETRY_MS = '50';
 const BUCKET = 'petpal-platform.firebasestorage.app';
 process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'petpal-platform', storageBucket: BUCKET });
 
@@ -63,10 +64,20 @@ async function mkUser(uid, profile, { auth = true, emailVerified = false } = {})
   if (profile) await db().doc(`users/${uid}`).set({ uid, name: `N ${uid}`, ...profile });
 }
 
-const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 1)]);
-const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 2)]);
+// Synthetic generated images (no real documents): a grey JPEG and a PNG.
+const sharp = require('sharp');
+let JPEG;
+let PNG;
+/** A Change for an onWrite trigger: before (null = didn't exist) → the stored doc. */
+const changeOf = async (path, before) => ({
+  before: before ? { exists: true, data: () => before } : { exists: false, data: () => undefined },
+  after: await snapOf(path),
+});
 
 async function main() {
+  JPEG = await sharp({ create: { width: 640, height: 400, channels: 3, background: '#7a7a7a' } })
+    .withMetadata({ exif: { IFD0: { Copyright: 'synthetic test image' } } }).jpeg().toBuffer();
+  PNG = await sharp({ create: { width: 480, height: 480, channels: 3, background: '#3355aa' } }).png().toBuffer();
   const restrict = test.wrap(fns.setUserRestriction);
   const review = test.wrap(fns.reviewVerificationRequest);
   const submit = test.wrap(fns.submitProviderVerification);
@@ -202,7 +213,7 @@ async function main() {
     () => submit({ idImage: JPEG.toString('base64'), selfieImage: JPEG.toString('base64') }, ctx('ownerA')), 'failed-precondition', 'not_provider');
   await expectError('submit: an already-verified provider is refused',
     () => submit({ idImage: JPEG.toString('base64'), selfieImage: JPEG.toString('base64') }, ctx('provB')), 'failed-precondition', 'already_verified');
-  await expectError('submit: a non-image is refused (type sniffed from bytes)',
+  await expectError('submit: a non-image is refused (decoded, not trusted)',
     () => submit({ idImage: Buffer.from('%PDF-1.4 not an image at all').toString('base64'), selfieImage: JPEG.toString('base64') }, ctx('provNew')),
     'invalid-argument', 'image_type');
   await expectError('submit: an oversized image is refused',
@@ -216,8 +227,8 @@ async function main() {
     vr.selfiePath === 'selfie_photos/provNew' && vr.idPhotoUrl === undefined, JSON.stringify(vr));
   const [idMeta] = await bucket().file('id_photos/provNew').getMetadata();
   const [selfieMeta] = await bucket().file('selfie_photos/provNew').getMetadata();
-  report('submit: photos stored with sniffed types and NO download token',
-    idMeta.contentType === 'image/jpeg' && selfieMeta.contentType === 'image/png' &&
+  report('submit: photos re-encoded server-side (JPEG) and stored with NO download token',
+    idMeta.contentType === 'image/jpeg' && selfieMeta.contentType === 'image/jpeg' &&
     !(idMeta.metadata || {}).firebaseStorageDownloadTokens && !(selfieMeta.metadata || {}).firebaseStorageDownloadTokens,
     JSON.stringify([idMeta.metadata, selfieMeta.metadata]));
   await expectError('submit: a second request while one is pending is refused',
@@ -325,22 +336,24 @@ async function main() {
   await d.doc('notifications/nm0').set({ userId: 'chatB', type: 'newMessage', body: 'hello earlier', data: { conversationId: 'chatA_chatB' } });
   await test.wrap(fns.onMessageCreate)(await snapOf('conversations/chatA_chatB/messages/m1'), { params: { conversationId: 'chatA_chatB', messageId: 'm1' } });
   const m1 = await data('conversations/chatA_chatB/messages/m1');
-  report('message filter: offensive message hidden', m1.hidden === true && m1.moderation.autoFlagged === true);
+  report('message filter: offensive message hidden AND its text redacted (held for admins)',
+    m1.hidden === true && m1.moderation.autoFlagged === true && m1.text === moderation.HIDDEN_PLACEHOLDER &&
+    (await data('moderation_holds/message_m1')).original.text === 'אתה בן זונה', JSON.stringify(m1));
   const auto = await data('reports/auto_message_m1');
   report('message filter: automatic report for admins (system reporter, author recorded)',
     auto && auto.reporterId === 'system' && auto.source === 'auto_filter' && auto.reportedUid === 'chatA' && auto.parentId === 'chatA_chatB');
   report('message filter: thread preview and the in-app notification text removed; other notifications kept',
-    (await data('conversations/chatA_chatB')).lastMessage === 'הודעה הוסתרה' && !(await exists('notifications/nm1')) && await exists('notifications/nm0'));
+    (await data('conversations/chatA_chatB')).lastMessage === moderation.HIDDEN_PLACEHOLDER && !(await exists('notifications/nm1')) && await exists('notifications/nm0'));
   await d.doc('conversations/chatA_chatB/messages/m2').set({ senderId: 'chatA', text: 'see you at 5', senderName: 'A' });
   await test.wrap(fns.onMessageCreate)(await snapOf('conversations/chatA_chatB/messages/m2'), { params: { conversationId: 'chatA_chatB', messageId: 'm2' } });
   report('message filter: a clean message is untouched', (await data('conversations/chatA_chatB/messages/m2')).hidden === undefined && !(await exists('reports/auto_message_m2')));
 
   // Posts & comments.
   await d.doc('posts/pBad').set({ authorUid: 'chatA', content: 'go kill yourself', likes: [], commentCount: 0 });
-  await test.wrap(fns.onPostCreate)(await snapOf('posts/pBad'), { params: { postId: 'pBad' } });
+  await test.wrap(fns.onPostWrite)(await changeOf('posts/pBad', null), { params: { postId: 'pBad' } });
   report('post filter: hidden + reported', (await data('posts/pBad')).hidden === true && (await exists('reports/auto_post_pBad')));
   await d.doc('posts/pMock').set({ authorUid: 'x', content: 'fuck', isMock: true, likes: [], commentCount: 0 });
-  await test.wrap(fns.onPostCreate)(await snapOf('posts/pMock'), { params: { postId: 'pMock' } });
+  await test.wrap(fns.onPostWrite)(await changeOf('posts/pMock', null), { params: { postId: 'pMock' } });
   report('post filter: demo data skipped', (await data('posts/pMock')).hidden === undefined);
   await d.doc('posts/pGood').set({ authorUid: 'chatA', content: 'lovely walk', likes: [], commentCount: 0 });
   await d.doc('posts/pGood/comments/c1').set({ authorUid: 'chatB', text: 'spamword here' });
@@ -414,15 +427,25 @@ async function main() {
   const adAudit = await auditsFor('admin_signin_deleted', 'adm');
   report('…and audited with remaining real admins = 0 (demo admins don\'t count)', adAudit.length === 1 && adAudit[0].remainingRealAdmins === 0);
 
+  const unverified = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA']);
+  report('restore-admin: refuses an account whose email isn\'t verified', unverified.refusal === 'email_not_verified');
+  await admin.auth().updateUser('chatA', { emailVerified: true });
   const dry = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA']);
   report('restore-admin: dry run changes nothing', dry.eligible === true && dry.changed === false && (await data('users/chatA')).role === 'petOwner');
-  const refused = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'ownerBan', '--apply']);
+  let noEmailErr = null;
+  try { await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA', '--apply']); } catch (e) { noEmailErr = e; }
+  report('restore-admin: --apply requires the account\'s email as a second identification', !!noEmailErr && (await data('users/chatA')).role === 'petOwner');
+  const mismatch = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA', '--email', 'someone-else@example.test', '--apply']);
+  report('restore-admin: a mismatching email is refused (wrong account never promoted)',
+    mismatch.refusal === 'email_mismatch' && mismatch.changed === false && (await data('users/chatA')).role === 'petOwner');
+  const refused = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'ownerBan', '--email', 'ownerBan@example.test', '--apply']);
   report('restore-admin: refuses a restricted account', refused.refusal === 'restricted' && (await data('users/ownerBan')).role === 'petOwner');
-  const applied = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA', '--apply']);
+  const applied = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA', '--email', 'CHATA@example.test', '--apply']);
   report('restore-admin: --apply grants admin (profile + claim), clears the alert, audits',
     applied.changed === true && (await data('users/chatA')).role === 'admin' && (await claimsOf('chatA')).role === 'admin' &&
     !(await data('system/alerts')).noAdmin && (await auditsFor('restore_admin', 'chatA')).length === 1);
-  const again = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatB', '--apply']);
+  await admin.auth().updateUser('chatB', { emailVerified: true });
+  const again = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatB', '--email', 'chatB@example.test', '--apply']);
   report('restore-admin: refuses while a real admin exists (use setUserRole)', again.refusal === 'admins_exist_use_setUserRole');
 
   // ═══ Phase D migration ═══════════════════════════════════════════════════
@@ -435,14 +458,15 @@ async function main() {
   report('migration dry run: reports work and writes nothing',
     dryRun.users.toExempt > 0 && dryRun.users.exempted === 0 && (await data('users/mig1')).emailVerificationExempt === undefined &&
     dryRun.providerActivity.ineligibleLiveListings >= 1 && dryRun.errors === 0, JSON.stringify(dryRun));
-  const applyRun = await migrate.run(['--project', 'petpal-platform', '--apply']);
+  const CUTOFF = new Date(Date.now() + 60_000).toISOString();
+  const applyRun = await migrate.run(['--project', 'petpal-platform', '--apply', '--created-before', CUTOFF]);
   report('migration: existing unverified accounts get the exemption; verified ones don\'t need it',
     (await data('users/mig1')).emailVerificationExempt === true && (await data('users/mig2')).emailVerificationExempt === undefined && applyRun.errors === 0);
   const leg = await data('users/migLegacy');
   report('migration: a pre-Phase-D deactivation becomes a recorded ban with the Storage claim',
     leg.restriction.kind === 'banned' && leg.restriction.by === 'migration' && (await claimsOf('migLegacy')).restrictedUntil === trust.PERMANENT_UNTIL_SECONDS);
   report('migration: listings are only reported unless --deactivate-ineligible-listings', (await data('walk_services/wsMig')).isActive === true);
-  await migrate.run(['--project', 'petpal-platform', '--apply', '--deactivate-ineligible-listings']);
+  await migrate.run(['--project', 'petpal-platform', '--apply', '--created-before', CUTOFF, '--deactivate-ineligible-listings']);
   report('migration: with the flag, ineligible live listings are hidden (restorable)',
     (await data('walk_services/wsMig')).isActive === false && (await data('walk_services/wsMig')).deactivatedBySystem === true);
   const second = await migrate.run(['--project', 'petpal-platform']);

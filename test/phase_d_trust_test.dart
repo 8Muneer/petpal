@@ -32,7 +32,7 @@ void main() {
     test('catches Hebrew insults with prefixes, niqqud and punctuation', () {
       expect(findBlockedTerms('אתה בן זונה!!'), isNotEmpty);
       expect(findBlockedTerms('ומזדיין'), isNotEmpty);
-      expect(findBlockedTerms('שַׁרְמוּטָה'), isNotEmpty);
+      expect(findBlockedTerms('ש\u05B7\u05C1ר\u05B0מו\u05BCט\u05B8ה'), isNotEmpty);
       expect(findBlockedTerms('אני אהרוג אותך'), isNotEmpty);
     });
 
@@ -53,6 +53,29 @@ void main() {
         'מחפש/ת מטפל/ת לחתול לסוף השבוע', '']) {
         expect(findBlockedTerms(t), isEmpty, reason: t);
       }
+    });
+
+    test('review: look-alike letters, spacing and doubled letters are caught (same as the server)', () {
+      expect(findBlockedTerms('fu\u0441k you'), isNotEmpty); // Cyrillic \u0441
+      expect(findBlockedTerms('f u c k'), isNotEmpty);
+      expect(findBlockedTerms('f.u.c.k'), isNotEmpty);
+      expect(findBlockedTerms('ז ו נ ה'), isNotEmpty);
+      expect(findBlockedTerms('fuuck'), isNotEmpty);
+      expect(findBlockedTerms('fu\u00ADck'), isNotEmpty); // soft hyphen
+    });
+
+    test('review: no false positives on "Niger" or "מזונה" (her food)', () {
+      expect(findBlockedTerms('I visited Niger'), isEmpty);
+      expect(findBlockedTerms('מזונה של החתולה'), isEmpty);
+      expect(findBlockedTerms('class assessment'), isEmpty);
+      expect(findBlockedTerms('הזונה'), isNotEmpty);
+    });
+
+    test('the allowlist is identical to the server allowlist (functions/moderation.js)', () {
+      final js = File('functions/moderation.js').readAsStringSync();
+      final block = RegExp(r"const ALLOWED_WORDS = new Set\(\[([\s\S]*?)\]\)").firstMatch(js)!.group(1)!;
+      final serverWords = RegExp(r"'([^']*)'").allMatches(block).map((m) => m.group(1)!).toSet();
+      expect(allowedWords, serverWords);
     });
 
     test('ContentBlockedException reads as the Hebrew message', () {
