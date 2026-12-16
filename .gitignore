@@ -85,3 +85,14 @@ final_presentation/
 
 # Documentation
 /docs/
+
+# Release signing (Phase E): upload keys and their passwords never enter git.
+key.properties
+**/key.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.mobileprovision
+*.p8
+android/app/upload-keystore*
