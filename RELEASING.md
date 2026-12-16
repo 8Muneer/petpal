@@ -32,8 +32,11 @@ App Check isn't activated in emulator builds.
 Use **Node 22 LTS**, the Cloud Functions runtime (`functions/package.json`
 engines). On other versions, an npm install can silently skip optional
 dependency subtrees that declare `engines` ranges excluding that version, such
-as firebase-admin's Firestore client. `npm test` starts with
-`test/dependencies.test.js`, which detects that.
+as firebase-admin's Firestore client. `functions/.npmrc` sets
+`engine-strict=true`, so npm refuses to install on another version, and
+`npm test` starts with `test/dependencies.test.js`, which checks the installed
+tree. `.nvmrc` pins the same version for nvm, fnm and similar tools
+(`nvm use`).
 
 ```bash
 flutter analyze

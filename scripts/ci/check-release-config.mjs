@@ -81,6 +81,21 @@ const unsafeScripts = Object.entries(pkg.scripts).filter(([, v]) => v.includes('
 check('every emulator test script uses the demo project', unsafeScripts.length === 0, unsafeScripts.join(', '));
 check('emulator guard exists', existsSync(join(root, 'functions/test/_emulator-guard.cjs')));
 
+// 8b. One Node version everywhere: functions engines, .nvmrc, CI. engine-strict
+//     makes npm refuse other versions instead of silently dropping optional
+//     dependency subtrees (firebase-admin's Firestore client).
+const nodePin = existsSync(join(root, '.nvmrc')) ? read('.nvmrc').trim() : '';
+const ciNode = (workflows.map(read).join('\n').match(/NODE_VERSION:\s*'(\d+)'/) || [])[1];
+check('Node version is pinned consistently (engines, .nvmrc, CI)', pkg.engines && pkg.engines.node === nodePin && ciNode === nodePin,
+  `engines=${pkg.engines && pkg.engines.node} .nvmrc=${nodePin} ci=${ciNode}`);
+check('functions npm installs are engine-strict',
+  existsSync(join(root, 'functions/.npmrc')) && /^engine-strict=true$/m.test(read('functions/.npmrc')));
+
+// 8c. CI runs with a read-only token and never uses repository secrets.
+const wfText = workflows.map(read).join('\n');
+check('workflows use a read-only token and no secrets',
+  /^permissions:\s*\n\s+contents:\s*read\s*$/m.test(wfText) && !/\$\{\{\s*secrets\./.test(wfText) && !/pull_request_target/.test(wfText));
+
 // 9. Store builds need a permanent identity. Google Play rejects com.example.*;
 //    the identifier migration waits for the owner's decision, so normal CI
 //    only warns and `--store` (a future store-release check) fails.
