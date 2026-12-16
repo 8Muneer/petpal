@@ -48,7 +48,10 @@ async function ok(name, fn) {
 
   await ok('installed major versions match package.json ranges', () => {
     for (const [name, range] of Object.entries(pkg.dependencies)) {
-      const installed = require(path.join(name, 'package.json')).version;
+      // Read the manifest from disk: packages with an "exports" map (such as
+      // firebase-admin 13) refuse require('<name>/package.json') on Linux.
+      const installed = JSON.parse(require('fs').readFileSync(
+        path.join(__dirname, '..', 'node_modules', name, 'package.json'), 'utf8')).version;
       const wantMajor = range.replace(/^[^\d]*/, '').split('.')[0];
       const wantMinor = range.replace(/^[^\d]*/, '').split('.')[1];
       // ^0.x ranges are pinned to the minor version.
