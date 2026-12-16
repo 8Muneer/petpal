@@ -34,6 +34,14 @@ const IMAGE_LIMITS = Object.freeze({
   timeoutSeconds: 10,
 });
 
+const VERIFICATION_IMAGE_LIMITS = Object.freeze({
+  ...IMAGE_LIMITS,
+  maxInputBytes: 3 * 1024 * 1024, // what submitProviderVerification accepts per image
+  minDimension: 200, // smaller can't show a readable document or face
+  outputMaxDimension: 2048,
+  outputQuality: 90,
+});
+
 const ACCEPTED_FORMATS = ['jpeg', 'png', 'webp'];
 
 class ImageRejectedError extends Error {
@@ -50,11 +58,35 @@ class ImageRejectedError extends Error {
  * or rejects with an ImageRejectedError naming the reason.
  */
 async function normalizeImage(buffer) {
+  const { data, info } = await reencode(buffer, IMAGE_LIMITS);
+  return {
+    data: data.toString('base64'),
+    mimeType: 'image/jpeg',
+    width: info.width,
+    height: info.height,
+    bytes: data.length,
+  };
+}
+
+/**
+ * Phase D: identity documents (ID photo, live selfie). Same decoding and
+ * bomb checks as normalizeImage, but kept large enough to read an ID card
+ * (≤ 2048 px, quality 90). Re-encoding drops all metadata — EXIF, GPS
+ * location, device details — which an ID photo has no reason to keep.
+ * Resolves to `{ buf, contentType: 'image/jpeg', width, height }`.
+ */
+async function normalizeVerificationImage(buffer) {
+  const { data, info } = await reencode(buffer, VERIFICATION_IMAGE_LIMITS);
+  return { buf: data, contentType: 'image/jpeg', width: info.width, height: info.height };
+}
+
+/** Decode-validate-re-encode shared by both: a metadata-free JPEG. */
+async function reencode(buffer, LIMITS) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw new ImageRejectedError('empty');
-  if (buffer.length > IMAGE_LIMITS.maxInputBytes) throw new ImageRejectedError('too_large');
+  if (buffer.length > LIMITS.maxInputBytes) throw new ImageRejectedError('too_large');
 
   const options = {
-    limitInputPixels: IMAGE_LIMITS.maxInputPixels,
+    limitInputPixels: LIMITS.maxInputPixels,
     failOn: 'truncated',
     sequentialRead: true,
     pages: 1, // first frame only
@@ -73,12 +105,12 @@ async function normalizeImage(buffer) {
 
   const { width, height } = meta;
   if (!width || !height) throw new ImageRejectedError('undecodable');
-  if (width > IMAGE_LIMITS.maxInputDimension || height > IMAGE_LIMITS.maxInputDimension ||
-      width * height > IMAGE_LIMITS.maxInputPixels) {
+  if (width > LIMITS.maxInputDimension || height > LIMITS.maxInputDimension ||
+      width * height > LIMITS.maxInputPixels) {
     throw new ImageRejectedError('too_many_pixels');
   }
-  if (Math.min(width, height) < IMAGE_LIMITS.minDimension) throw new ImageRejectedError('too_small');
-  if (Math.max(width, height) / Math.min(width, height) > IMAGE_LIMITS.maxAspectRatio) {
+  if (Math.min(width, height) < LIMITS.minDimension) throw new ImageRejectedError('too_small');
+  if (Math.max(width, height) / Math.min(width, height) > LIMITS.maxAspectRatio) {
     throw new ImageRejectedError('extreme_aspect_ratio');
   }
 
@@ -86,24 +118,18 @@ async function normalizeImage(buffer) {
     const { data, info } = await sharp(buffer, options)
       .rotate() // apply EXIF orientation, then the orientation tag is dropped with the rest
       .resize({
-        width: IMAGE_LIMITS.outputMaxDimension,
-        height: IMAGE_LIMITS.outputMaxDimension,
+        width: LIMITS.outputMaxDimension,
+        height: LIMITS.outputMaxDimension,
         fit: 'inside',
         withoutEnlargement: true,
       })
-      .jpeg({ quality: IMAGE_LIMITS.outputQuality })
-      .timeout({ seconds: IMAGE_LIMITS.timeoutSeconds })
+      .jpeg({ quality: LIMITS.outputQuality })
+      .timeout({ seconds: LIMITS.timeoutSeconds })
       .toBuffer({ resolveWithObject: true });
-    return {
-      data: data.toString('base64'),
-      mimeType: 'image/jpeg',
-      width: info.width,
-      height: info.height,
-      bytes: data.length,
-    };
+    return { data, info };
   } catch (_) {
     throw new ImageRejectedError('undecodable');
   }
 }
 
-module.exports = { normalizeImage, ImageRejectedError, IMAGE_LIMITS };
+module.exports = { normalizeImage, normalizeVerificationImage, ImageRejectedError, IMAGE_LIMITS, VERIFICATION_IMAGE_LIMITS };

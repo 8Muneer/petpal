@@ -4,9 +4,13 @@ service cloud.firestore {
 
     // Returns true when the requesting user has role == 'admin' in their
     // /users/{uid} document. Used to gate all POI write operations.
+    // Phase D review: an admin profile that is itself restricted (only
+    // possible through legacy data — setUserRestriction refuses admins) has
+    // no admin powers. Same cached document read as before.
     function isAdmin() {
       return request.auth != null &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' &&
+        !restricted(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
     }
 
     // The booking's effective end date: endDate for sitting bookings, requestedDate
@@ -116,8 +120,13 @@ service cloud.firestore {
         !request.resource.data.keys().hasAny(['accountDeletion']) &&
         // Phase D: restriction/exemption fields are server-only, and a
         // profile can't be created inactive.
-        (isAdmin() || !request.resource.data.keys().hasAny(serverOnlyUserFields())) &&
-        (isAdmin() || request.resource.data.get('isActive', true) == true) &&
+        // (Only an admin seeding a demo profile may set them — never on a
+        // real account, so no one can give themselves or anyone else the
+        // legacy email exemption.)
+        (!request.resource.data.keys().hasAny(serverOnlyUserFields()) ||
+         (request.resource.data.get('isMock', false) == true && isAdmin())) &&
+        (request.resource.data.get('isActive', true) == true ||
+         (request.resource.data.get('isMock', false) == true && isAdmin())) &&
         // A deleted account can't be brought back: an ID token issued before
         // the deletion stays valid for up to an hour, and must not recreate
         // the public profile in that window.
@@ -255,7 +264,10 @@ service cloud.firestore {
         isActiveUser() &&
         (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['likes']) ||
          isOwnLikeToggle()) &&
-        (request.auth.uid == resource.data.authorUid ||
+        // The author edits their post — unless the content filter hid it
+        // (editing would put new text under a hidden post that admins are
+        // reviewing; the author can still delete it).
+        ((request.auth.uid == resource.data.authorUid && resource.data.get('hidden', false) != true) ||
          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']));
       // Admins may remove any post (moderation). Its comments are cleaned up
       // by the onPostDelete Cloud Function.
@@ -717,6 +729,7 @@ service cloud.firestore {
          request.resource.data.targetId == resource.data.targetId &&
          request.resource.data.type == resource.data.type &&
          resource.data.get('rateLimited', false) != true &&
+         resource.data.get('selfReport', false) != true &&
          cleanNewReport(request.resource.data) &&
          isActiveUser()) ||
         // Re-seeding overwrites a prior mock report at the same deterministic
@@ -725,6 +738,15 @@ service cloud.firestore {
         (resource.data.isMock == true && request.resource.data.isMock == true && isAdmin())
       );
       allow delete: if false;
+    }
+
+    // ── moderation_holds (Phase D) ───────────────────────────────────────────
+    // The original text of content the filter hid (the content itself keeps
+    // only a placeholder). Admins read it to review a report; it's written and
+    // restored only by Cloud Functions.
+    match /moderation_holds/{holdId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // ── support_requests (Phase D) ───────────────────────────────────────────
@@ -771,6 +793,8 @@ service cloud.firestore {
         request.auth.uid in get(/databases/$(database)/documents/conversations/$(request.resource.data.data.conversationId)).data.participants &&
         request.resource.data.userId in get(/databases/$(database)/documents/conversations/$(request.resource.data.data.conversationId)).data.participants &&
         request.resource.data.userId != request.auth.uid &&
+        request.resource.data.get('title', '') is string && request.resource.data.get('title', '').size() <= 200 &&
+        request.resource.data.get('body', '') is string && request.resource.data.get('body', '').size() <= 200 &&
         canAct() &&
         !blockedEitherWay(request.auth.uid, request.resource.data.userId);
       allow update: if request.auth != null &&

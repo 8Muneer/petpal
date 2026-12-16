@@ -652,6 +652,32 @@ exports.onReviewWrite = functions.firestore
 //  recipient's registered tokens and actually sends the push, the same way
 //  onReviewWrite owns the review notification.
 // ─────────────────────────────────────────────────────────────────────────────
+/** How long onMessageCreate waits before its second preview/notification scrub. */
+const MESSAGE_SCRUB_RETRY_MS = Number(process.env.MESSAGE_SCRUB_RETRY_MS || 4000);
+
+/**
+ * STORE-4: removes a hidden message's text from the conversation preview and
+ * from the recipient's in-app "new message" notifications (the sending client
+ * writes both; it shortens the notification body to 80 characters).
+ */
+async function scrubMessagePreview(db, convoRef, recipientId, conversationId, text) {
+  const preview = text.length > 80 ? text.substring(0, 80) : text;
+  await db.runTransaction(async (tx) => {
+    const c = await tx.get(convoRef);
+    if (c.exists && (c.data().lastMessage === text || c.data().lastMessage === preview)) {
+      tx.update(convoRef, { lastMessage: moderation.HIDDEN_PLACEHOLDER });
+    }
+  }).catch((e) => console.error('[onMessageCreate] preview cleanup failed:', e.code || e.message));
+  const notes = await db.collection('notifications')
+    .where('userId', '==', recipientId).where('data.conversationId', '==', conversationId).get()
+    .catch(() => null);
+  if (notes) {
+    await Promise.all(notes.docs
+      .filter((n) => n.data().type === 'newMessage' && (n.data().body === preview || n.data().body === text))
+      .map((n) => n.ref.delete().catch(() => {})));
+  }
+}
+
 exports.onMessageCreate = functions.firestore
   .document('conversations/{conversationId}/messages/{messageId}')
   .onCreate(async (snap, context) => {
@@ -677,23 +703,18 @@ exports.onMessageCreate = functions.firestore
     });
     if (hits.length > 0) {
       // The sender's client also wrote the text into the thread preview and
-      // the recipient's in-app notification — take it out of both
-      // (best-effort: the client's notification may land after this runs).
-      const preview = msg.text.length > 80 ? msg.text.substring(0, 80) : msg.text;
-      await db.runTransaction(async (tx) => {
-        const c = await tx.get(convoSnap.ref);
-        if (c.exists && c.data().lastMessage === msg.text) tx.update(convoSnap.ref, { lastMessage: 'הודעה הוסתרה' });
-      }).catch((e) => console.error('[onMessageCreate] preview cleanup failed:', e.code || e.message));
-      const notes = await db.collection('notifications')
-        .where('userId', '==', recipientId).where('data.conversationId', '==', conversationId).get()
-        .catch(() => null);
-      if (notes) {
-        await Promise.all(notes.docs
-          .filter((n) => n.data().type === 'newMessage' && n.data().body === preview)
-          .map((n) => n.ref.delete().catch(() => {})));
-      }
+      // the recipient's in-app notification — take it out of both. The
+      // client's writes can land after this runs, so a second pass follows a
+      // few seconds later.
+      await scrubMessagePreview(db, convoSnap.ref, recipientId, conversationId, msg.text);
+      await new Promise((r) => setTimeout(r, MESSAGE_SCRUB_RETRY_MS));
+      await scrubMessagePreview(db, convoSnap.ref, recipientId, conversationId, msg.text);
       return null;
     }
+
+    // STORE-4: a block made between the message being written and this
+    // trigger running (or an older build's send racing the block) — no push.
+    if (await trust.isBlockedEitherWay(msg.senderId, recipientId)) return null;
 
     // Push tokens live in the private account doc (SEC-1); during the
     // migration window a legacy copy may still sit on the public profile.
@@ -770,17 +791,47 @@ exports.onCommentCreate = functions.firestore
     return null;
   });
 
-/** STORE-4: offensive posts are hidden and reported (see moderation.js). */
-exports.onPostCreate = functions.firestore
+/**
+ * STORE-4: offensive posts are redacted, hidden and reported (see
+ * moderation.js) — new posts, and edits that change the text (the app lets
+ * authors edit, and an edit could otherwise slip offensive text into a post
+ * that was clean when created). The redaction write and an admin's restore
+ * write trigger this again; neither is screened twice.
+ */
+exports.onPostWrite = functions.firestore
   .document('posts/{postId}')
-  .onCreate(async (snap, context) => {
-    const p = snap.data() || {};
-    if (p.isMock === true) return null;
+  .onWrite(async (change, context) => {
+    if (!change.after.exists) return null;
+    const p = change.after.data() || {};
+    if (p.isMock === true || p.hidden === true) return null;
+    const before = change.before.exists ? change.before.data() : null;
+    const text = moderation.textOf('post', p);
+    if (before) {
+      if (moderation.textOf('post', before) === text) return null; // likes, etc.
+      const restoredNow = p.moderation && p.moderation.restored === true &&
+        !(before.moderation && before.moderation.restored === true);
+      if (restoredNow) return null; // an admin just put it back
+    }
     await moderation.screenNewContent({
-      ref: snap.ref, text: [p.content, p.text, p.caption].filter((x) => typeof x === 'string').join(' '),
-      type: 'post', targetId: context.params.postId, authorUid: p.authorUid,
+      ref: change.after.ref, text, type: 'post', targetId: context.params.postId, authorUid: p.authorUid,
     });
     return null;
+  });
+
+/** Admin: restore content the filter hid by mistake (audited). */
+exports.restoreModeratedContent = functions
+  .runWith({ maxInstances: 5, timeoutSeconds: 60 })
+  .https.onCall(async (data, context) => {
+    if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
+    await protections.checkAppCheck(context, 'restoreModeratedContent');
+    await trust.requireAdmin(context.auth.uid);
+    await protections.consumeQuota(context.auth.uid, 'restoreModeratedContent');
+    const type = data && data.type;
+    const targetId = data && data.targetId;
+    if (!['post', 'comment', 'message'].includes(type) || typeof targetId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(targetId)) {
+      throw new functions.https.HttpsError('invalid-argument', 'type and targetId are required.');
+    }
+    return moderation.restoreHeldContent({ actorUid: context.auth.uid, type, targetId });
   });
 
 exports.onCommentDelete = functions.firestore
@@ -1548,7 +1599,7 @@ exports.triageReport = functions
   // Admin-only — mirrors the moderation queue's own access control.
   const callerSnap = await admin.firestore()
     .collection('users').doc(context.auth.uid).get();
-  if (callerSnap.data()?.role !== 'admin') {
+  if (callerSnap.data()?.role !== 'admin' || trust.restrictionState(callerSnap.data()).restricted) {
     throw new functions.https.HttpsError(
       'permission-denied', 'Only an admin can triage reports.');
   }
@@ -1678,7 +1729,7 @@ exports.setUserRole = functions
   // conflict, so one retries, sees a single admin left, and is refused.
   const { callerSnap, targetSnap, previousRole } = await db.runTransaction(async (tx) => {
     const [caller, target] = await tx.getAll(callerRef, targetRef);
-    if (caller.data()?.role !== 'admin') {
+    if (caller.data()?.role !== 'admin' || trust.restrictionState(caller.data()).restricted) {
       throw new functions.https.HttpsError(
         'permission-denied',
         'Only an admin can change a user\'s role.'
@@ -1773,7 +1824,7 @@ exports.seedMockAdmins = functions
   // user could write role:'admin' docs with arbitrary content.
   const db = admin.firestore();
   const callerSnap = await db.collection('users').doc(context.auth.uid).get();
-  if (callerSnap.data()?.role !== 'admin') {
+  if (callerSnap.data()?.role !== 'admin' || trust.restrictionState(callerSnap.data()).restricted) {
     throw new functions.https.HttpsError(
       'permission-denied',
       'Only an admin can seed demo data.'
@@ -1904,10 +1955,10 @@ exports.getVerificationImage = functions
     if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
     await protections.checkAppCheck(context, 'getVerificationImage');
     const db = admin.firestore();
-    const caller = await db.collection('users').doc(context.auth.uid).get();
-    if (caller.data()?.role !== 'admin') {
+    // Phase D: an admin account that is itself restricted can't view them either.
+    await trust.requireAdmin(context.auth.uid).catch(() => {
       throw new functions.https.HttpsError('permission-denied', 'Only an admin can view verification documents.');
-    }
+    });
     await protections.consumeQuota(context.auth.uid, 'getVerificationImage');
     const requestId = data && typeof data.requestId === 'string' ? data.requestId : '';
     const kind = data && data.kind;
@@ -2002,6 +2053,25 @@ exports.setUserRestriction = functions
     });
   });
 
+/**
+ * SAFE-1 upkeep, hourly: tidies up suspensions whose end has passed (profile
+ * active again, Storage claim removed, system-hidden listings restored when
+ * eligible, audited), and reconciles restricted accounts (a booking accept
+ * that raced the restriction is withdrawn; the Storage claim re-synced).
+ * Enforcement never waits for this — rules and callables stop restricting at
+ * suspendedUntil on their own, and deny restricted accounts immediately.
+ */
+exports.trustMaintenance = functions
+  .runWith({ timeoutSeconds: 300, memory: '256MB' })
+  .pubsub.schedule('every 60 minutes')
+  .timeZone('Asia/Jerusalem')
+  .onRun(async () => {
+    const expired = await trust.expireSuspensions();
+    const reconciled = await trust.reconcileRestrictedAccounts();
+    console.log('[trustMaintenance]', JSON.stringify({ expired, reconciled }));
+    return null;
+  });
+
 /** SAFE-2: admin approves/rejects a verification request, or revokes a verification. Audited. */
 exports.reviewVerificationRequest = functions
   .runWith({ maxInstances: 5, timeoutSeconds: 120 })
@@ -2020,31 +2090,37 @@ exports.reviewVerificationRequest = functions
     });
   });
 
-const VERIFICATION_IMAGE_MAX_BYTES = 3 * 1024 * 1024; // two images stay under the 10 MB callable limit as base64
+const VERIFICATION_IMAGE_MAX_BYTES = images.VERIFICATION_IMAGE_LIMITS.maxInputBytes; // two images stay under the 10 MB callable limit as base64
 
-/** Content type from the file's first bytes, or null if it isn't a supported image. */
-function sniffImageType(buf) {
-  if (buf.length < 12) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
-  if (buf.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
-  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
-  if (buf.slice(4, 8).toString('ascii') === 'ftyp' && /^(heic|heix|hevc|mif1|msf1)$/.test(buf.slice(8, 12).toString('ascii'))) return 'image/heic';
-  return null;
-}
-
+/** Cheap shape check of a base64 image argument (before any quota is used). */
 function decodeVerificationImage(value, label) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new functions.https.HttpsError('invalid-argument', `${label} is required.`);
+  }
+  // base64 is 4/3 of the bytes; refuse oversized input before decoding it.
+  if (value.length > Math.ceil(VERIFICATION_IMAGE_MAX_BYTES / 3) * 4 + 4) {
+    throw new functions.https.HttpsError('invalid-argument', `${label} is too large.`, { reason: 'image_size' });
   }
   const buf = Buffer.from(value, 'base64');
   if (buf.length === 0 || buf.length > VERIFICATION_IMAGE_MAX_BYTES) {
     throw new functions.https.HttpsError('invalid-argument', `${label} is empty or too large.`, { reason: 'image_size' });
   }
-  const contentType = sniffImageType(buf);
-  if (!contentType) {
-    throw new functions.https.HttpsError('invalid-argument', `${label} is not a supported image.`, { reason: 'image_type' });
+  return buf;
+}
+
+/**
+ * Decodes and re-encodes an ID/selfie image (images.normalizeVerificationImage):
+ * only real JPEG/PNG/WebP pixels are stored, never the uploaded bytes, and
+ * all metadata (EXIF, GPS location, device) is dropped.
+ */
+async function normalizeVerificationUpload(buf, label) {
+  try {
+    return await images.normalizeVerificationImage(buf);
+  } catch (err) {
+    if (!(err instanceof images.ImageRejectedError)) throw err;
+    const reason = ['too_large', 'too_many_pixels'].includes(err.reason) ? 'image_size' : 'image_type';
+    throw new functions.https.HttpsError('invalid-argument', `${label} is not a usable image (${err.reason}).`, { reason });
   }
-  return { buf, contentType };
 }
 
 /**
@@ -2069,8 +2145,11 @@ exports.submitProviderVerification = functions
     }
     // Cheap checks first, so a malformed or duplicate call doesn't use up the
     // provider's allowance; the quota then guards the Storage writes.
-    const id = decodeVerificationImage(data && data.idImage, 'idImage');
-    const selfie = decodeVerificationImage(data && data.selfieImage, 'selfieImage');
+    const idRaw = decodeVerificationImage(data && data.idImage, 'idImage');
+    const selfieRaw = decodeVerificationImage(data && data.selfieImage, 'selfieImage');
+    if (profile.accountDeletion === 'pending') {
+      throw new functions.https.HttpsError('failed-precondition', 'This account is being deleted.', { reason: 'account_deleting' });
+    }
 
     const db = admin.firestore();
     const pending = db.collection('verification_requests').where('userId', '==', uid).where('status', '==', 'pending');
@@ -2078,6 +2157,9 @@ exports.submitProviderVerification = functions
       throw new functions.https.HttpsError('failed-precondition', 'A request is already waiting for review.', { reason: 'already_pending' });
     }
     await protections.consumeQuota(uid, 'submitProviderVerification');
+    // Decoding is the expensive step, so it runs after the quota.
+    const id = await normalizeVerificationUpload(idRaw, 'idImage');
+    const selfie = await normalizeVerificationUpload(selfieRaw, 'selfieImage');
 
     const bucket = admin.storage().bucket();
     const idPath = `id_photos/${uid}`;
@@ -2116,11 +2198,41 @@ exports.submitProviderVerification = functions
  * are closed automatically (`rateLimited`), so a flood can't bury the queue.
  * Redelivered events aren't charged twice (idempotency key).
  */
+/** Who wrote the reported content (uid), or null when it can't be found. */
+async function reportedAuthor(r) {
+  const db = admin.firestore();
+  const id = typeof r.targetId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(r.targetId) ? r.targetId : null;
+  const parent = typeof r.parentId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(r.parentId) ? r.parentId : null;
+  if (!id) return null;
+  if (r.type === 'user') return id;
+  if (r.type === 'post') return (await db.collection('posts').doc(id).get()).data()?.authorUid || null;
+  if (r.type === 'comment' && parent) {
+    return (await db.collection('posts').doc(parent).collection('comments').doc(id).get()).data()?.authorUid || null;
+  }
+  if (r.type === 'message' && parent) {
+    return (await db.collection('conversations').doc(parent).collection('messages').doc(id).get()).data()?.senderId || null;
+  }
+  return null;
+}
+
 exports.onReportCreate = functions.firestore
   .document('reports/{reportId}')
   .onCreate(async (snap, context) => {
     const r = snap.data() || {};
     if (r.isMock === true || r.reporterId === 'system' || !r.reporterId) return null;
+    // The rules refuse a report naming the reporter as reportedUid, but a
+    // client can leave reportedUid out — look up who actually wrote the
+    // content. Reports on your own content are closed; for the rest the
+    // author is recorded for the admins (reports are admin-only reads).
+    const author = await reportedAuthor(r).catch(() => null);
+    if (author && author === r.reporterId) {
+      await snap.ref.update({
+        status: 'dismissed', selfReport: true, resolvedBy: 'system',
+        resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return null;
+    }
+    if (author && !r.reportedUid) await snap.ref.update({ reportedUid: author }).catch(() => {});
     try {
       await protections.consumeQuota(r.reporterId, 'submitReport', Date.now(),
         { idempotencyKey: `report_${context.params.reportId}` });
