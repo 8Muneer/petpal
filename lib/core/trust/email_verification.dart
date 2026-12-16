@@ -72,6 +72,10 @@ class EmailVerificationService {
   }
 }
 
+/// The app-wide instance: signup, the banner and the profile screen share
+/// one resend cooldown (separate instances would each allow a send).
+final emailVerificationService = EmailVerificationService();
+
 class EmailSendResult {
   const EmailSendResult(this.sent, this.message);
   final bool sent;

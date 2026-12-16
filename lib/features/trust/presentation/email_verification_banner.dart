@@ -22,7 +22,7 @@ class EmailVerificationBanner extends StatefulWidget {
 }
 
 class _EmailVerificationBannerState extends State<EmailVerificationBanner> {
-  late final EmailVerificationService _service = widget.service ?? EmailVerificationService();
+  late final EmailVerificationService _service = widget.service ?? emailVerificationService;
   bool _busy = false;
   Timer? _tick;
 

@@ -36,6 +36,12 @@ class ContentReport {
   final String? aiAction; // delete | dismiss | escalate
   final String? aiRationale;
 
+  /// 'auto_filter' for reports the server's content filter filed (the
+  /// content was hidden and its text held for review); null for user reports.
+  final String? source;
+
+  bool get isAutoFilter => source == 'auto_filter';
+
   ContentReport({
     required this.id,
     required this.targetId,
@@ -51,6 +57,7 @@ class ContentReport {
     this.aiCategory,
     this.aiAction,
     this.aiRationale,
+    this.source,
   });
 
   bool get isAnalyzed => aiSeverity != null;
@@ -80,6 +87,7 @@ class ContentReport {
       aiCategory: data['aiCategory'] as String?,
       aiAction: data['aiAction'] as String?,
       aiRationale: data['aiRationale'] as String?,
+      source: data['source'] as String?,
     );
   }
 

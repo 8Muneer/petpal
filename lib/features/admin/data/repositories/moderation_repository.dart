@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:petpal/features/admin/domain/entities/report_model.dart';
 
@@ -44,6 +45,20 @@ class ModerationRepository {
   }) async {
     if (targetId.isEmpty) return null;
     try {
+      // Content the filter hid keeps only a placeholder; the original text
+      // is held for admins in moderation_holds.
+      if (type != ReportType.user) {
+        final hold = (await _firestore
+                .collection('moderation_holds')
+                .doc('${type.name}_$targetId')
+                .get())
+            .data();
+        final original = hold?['original'];
+        if (original is Map) {
+          final text = original.values.whereType<String>().join(' ').trim();
+          if (text.isNotEmpty) return text;
+        }
+      }
       switch (type) {
         case ReportType.post:
           final d =
@@ -122,6 +137,15 @@ class ModerationRepository {
       });
     }
     await batch.commit();
+  }
+
+  /// Puts back content the automatic filter hid by mistake (server-side,
+  /// admin-only, audited). Returns false if the content no longer exists.
+  Future<bool> restoreModeratedContent(ReportType type, String targetId) async {
+    final res = await FirebaseFunctions.instance
+        .httpsCallable('restoreModeratedContent')
+        .call<Map<String, dynamic>>({'type': type.name, 'targetId': targetId});
+    return res.data['restored'] == true;
   }
 
   Future<void> resolveReport({

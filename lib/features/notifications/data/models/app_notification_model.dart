@@ -37,6 +37,9 @@ class AppNotificationModel extends AppNotification {
         type = NotificationType.bookingDeclined;
         break;
       case 'bookingCancelled':
+      // Phase D: the other party became unavailable during a booking that
+      // was kept (under way / awaiting confirmation) — same icon and route.
+      case 'bookingPartyUnavailable':
         type = NotificationType.bookingCancelled;
         break;
       case 'newMessage':

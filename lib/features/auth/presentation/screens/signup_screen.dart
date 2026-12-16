@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:petpal/core/legal/legal_documents.dart';
+import 'package:petpal/core/trust/email_verification.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/utils/validators.dart';
 import 'package:petpal/features/auth/data/datasources/id_photo_service.dart';
@@ -382,7 +383,8 @@ class _SignupScreenState extends State<SignupScreen>
 
         // AUTH-1: messaging, bookings, posts and offers need a verified
         // email. Sent now; the app offers a resend (rate limited) later.
-        try { await cred.user?.sendEmailVerification(); } catch (_) {}
+        // Through the shared service, so this send starts the resend cooldown.
+        try { await emailVerificationService.send(); } catch (_) {}
 
         if (!_isPetOwner && !await _submitVerification(uid)) {
           // Stay signed in on this screen so the button can retry.

@@ -1180,8 +1180,8 @@ class _BioSection extends StatelessWidget {
 //  Technical Info Section
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// One per app run, so the resend cooldown survives rebuilds.
-final _emailService = EmailVerificationService();
+/// The shared instance, so the resend cooldown is the same everywhere.
+final _emailService = emailVerificationService;
 
 class _TechnicalInfoSection extends StatelessWidget {
   final UserProfile profile;
