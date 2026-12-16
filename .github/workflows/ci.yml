@@ -8,15 +8,16 @@
 # contains a deploy command or cloud credentials.
 name: CI
 
-# Pull requests, pushes to main, and manual runs. Feature-branch pushes don't
-# trigger it on their own, to keep GitHub Actions minutes predictable (private
-# repositories have a monthly free allowance; with the default $0 spending
-# limit, jobs stop instead of costing money).
+# Pull requests, pushes to main and to feature branches, and manual runs.
+# Feature-branch runs validate work before a pull request exists. Standard
+# GitHub-hosted runners are free for public repositories; if the repository
+# becomes private, the monthly free allowance applies, and with the default $0
+# spending limit, jobs stop instead of costing money.
 on:
   pull_request:
     paths-ignore: ['**.md']
   push:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**']
     paths-ignore: ['**.md']
   workflow_dispatch:
 
@@ -147,11 +148,14 @@ jobs:
           channel: stable
           cache: true
       - name: npm audit (Cloud Functions production dependencies)
-        # Known findings that need major upgrades (firebase-admin 14, sharp
-        # 0.35) are tracked in the Phase E dependency review; until those land
-        # this step reports without failing the build.
+        # Fails on any high or critical finding. The remaining moderate
+        # findings (uuid < 11.1.1 inside google-gax and the Cloud Storage
+        # client) are fixed only by firebase-admin 14, which needs the
+        # modular-API migration; they are reported here without failing.
         working-directory: functions
-        run: npm audit --omit=dev --audit-level=critical || echo "::warning::npm audit reports vulnerabilities (see log)"
+        run: |
+          npm audit --omit=dev --audit-level=high
+          npm audit --omit=dev || echo "::warning::moderate npm audit findings remain (see log)"
       - name: Flutter dependency report
         run: |
           flutter pub get
