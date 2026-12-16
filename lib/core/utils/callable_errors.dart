@@ -37,6 +37,29 @@ String callableErrorMessage(
       return 'מחיקת החשבון כבר מתבצעת. המתן/י מספר דקות.';
     case 'deletion_incomplete':
       return 'מחיקת החשבון לא הושלמה. נסה/י שוב — המחיקה תמשיך מהמקום שבו נעצרה.';
+    // Phase D — trust & safety.
+    case 'account_restricted':
+      return 'החשבון שלך מוגבל כרגע ולכן לא ניתן לבצע פעולה זו. לפרטים ולערעור פנה/י לתמיכה.';
+    case 'email_not_verified':
+      return 'יש לאמת את כתובת האימייל לפני פעולה זו. שלחנו קישור אימות — אפשר לשלוח שוב מהמסך הראשי.';
+    case 'provider_unavailable':
+      return 'נותן/ת השירות אינו/ה זמין/ה כרגע לקבלת הזמנות.';
+    case 'blocked':
+      return 'לא ניתן לבצע פעולה זו מול משתמש/ת זה/ו.';
+    case 'already_pending':
+      return 'בקשת האימות שלך כבר ממתינה לבדיקה.';
+    case 'already_verified':
+      return 'החשבון שלך כבר מאומת.';
+    case 'already_decided':
+      return 'הבקשה כבר טופלה על ידי מנהל/ת אחר/ת.';
+    case 'not_provider':
+      return 'אימות זהות נדרש רק לנותני שירות.';
+    case 'image_size':
+      return 'התמונה גדולה מדי. צלם/י שוב ונסה/י שוב.';
+    case 'image_type':
+      return 'הקובץ אינו תמונה נתמכת (JPEG, PNG, WEBP או HEIC).';
+    case 'target_restricted':
+      return 'לא ניתן למנות משתמש/ת מוגבל/ת למנהל/ת.';
   }
 
   switch (error.code) {
@@ -67,3 +90,12 @@ String callableErrorMessage(
       return fallback;
   }
 }
+
+/// Hebrew text for a Firestore write that the security rules refused.
+///
+/// Phase D rules refuse writes from suspended/banned accounts, accounts whose
+/// email isn't verified, unverified providers and across a block — the
+/// client can't tell which from a `permission-denied`, so this names them.
+const String trustDeniedMessage =
+    'הפעולה לא אושרה. ייתכן שהחשבון מוגבל, שכתובת האימייל טרם אומתה, '
+    'או שלא ניתן ליצור קשר עם משתמש/ת זה/ו.';

@@ -137,9 +137,23 @@ class AdminRepository {
     );
   }
 
-  Future<void> updateUserStatus(String userId, bool isActive) async {
-    await _firestore.collection('users').doc(userId).update({
-      'isActive': isActive,
+  /// SAFE-1: suspend ([days]), ban, or lift a restriction through the
+  /// setUserRestriction Cloud Function — audited, refreshes the user's
+  /// claims and revokes their sessions, withdraws their open activity.
+  /// firestore.rules make the restriction fields server-only.
+  Future<void> setUserRestriction({
+    required String targetUid,
+    required String action, // 'suspend' | 'ban' | 'lift'
+    int? days,
+    String? reasonCode,
+    String? note,
+  }) async {
+    await FirebaseFunctions.instance.httpsCallable('setUserRestriction').call({
+      'targetUid': targetUid,
+      'action': action,
+      if (days != null) 'days': days,
+      if (reasonCode != null) 'reasonCode': reasonCode,
+      if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
     });
   }
 
@@ -177,32 +191,22 @@ class AdminRepository {
             .toList());
   }
 
-  Future<void> updateVerificationStatus({
-    required String requestId,
-    required String userId,
-    required String status,
+  /// SAFE-2: approve/reject a request, or revoke a provider's verification
+  /// ([targetUid], decision 'revoke'), through the reviewVerificationRequest
+  /// Cloud Function (transactional, audited). Clients can't write isVerified
+  /// or the request status directly.
+  Future<void> reviewVerification({
+    String? requestId,
+    String? targetUid,
+    required String decision, // 'approve' | 'reject' | 'revoke'
     String? notes,
-    required String adminId,
   }) async {
-    final batch = _firestore.batch();
-
-    // Update the request
-    batch
-        .update(_firestore.collection('verification_requests').doc(requestId), {
-      'status': status,
-      'notes': notes,
-      'reviewedBy': adminId,
-      'resolvedAt': FieldValue.serverTimestamp(),
+    await FirebaseFunctions.instance.httpsCallable('reviewVerificationRequest').call({
+      if (requestId != null) 'requestId': requestId,
+      if (targetUid != null) 'targetUid': targetUid,
+      'decision': decision,
+      if (notes != null && notes.isNotEmpty) 'notes': notes,
     });
-
-    // If approved, update the user's verified status
-    if (status == 'approved') {
-      batch.update(_firestore.collection('users').doc(userId), {
-        'isVerified': true,
-      });
-    }
-
-    await batch.commit();
   }
 }
 

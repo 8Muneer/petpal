@@ -7,6 +7,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 
+import 'package:petpal/core/trust/email_verification.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/widgets/app_card.dart';
 import 'package:petpal/core/widgets/hero_decorations.dart';
@@ -415,6 +416,7 @@ class _ProfileBody extends StatelessWidget {
                               onEdit: onEdit,
                               onSecurity: onSecurity,
                               onPrivacy: onPrivacy,
+                              isProvider: profile.role == UserRole.serviceProvider,
                             ),
                           ],
                         ),
@@ -949,10 +951,13 @@ class _AccountSettingsSection extends StatelessWidget {
   final VoidCallback onSecurity;
   final VoidCallback onPrivacy;
 
+  final bool isProvider;
+
   const _AccountSettingsSection({
     required this.onEdit,
     required this.onSecurity,
     required this.onPrivacy,
+    this.isProvider = false,
   });
 
   @override
@@ -989,6 +994,42 @@ class _AccountSettingsSection extends StatelessWidget {
             subtitle: 'מי רואה את הפרופיל שלך',
             accent: AppColors.regalNavy,
             onTap: onPrivacy,
+          ),
+          // Phase D: provider identity verification, blocks, support.
+          if (isProvider) ...[
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16),
+              child: Divider(height: 1, thickness: 0.8, color: AppColors.divider),
+            ),
+            _PremiumSettingTile(
+              icon: Icons.verified_user_rounded,
+              title: 'אימות זהות',
+              subtitle: 'סטטוס האימות והגשה מחדש',
+              accent: AppColors.success,
+              onTap: () => context.push('/profile/verification'),
+            ),
+          ],
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16),
+            child: Divider(height: 1, thickness: 0.8, color: AppColors.divider),
+          ),
+          _PremiumSettingTile(
+            icon: Icons.block_rounded,
+            title: 'משתמשים חסומים',
+            subtitle: 'צפייה וביטול חסימות',
+            accent: AppColors.error,
+            onTap: () => context.push('/profile/blocked'),
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16),
+            child: Divider(height: 1, thickness: 0.8, color: AppColors.divider),
+          ),
+          _PremiumSettingTile(
+            icon: Icons.support_agent_rounded,
+            title: 'פנייה לתמיכה',
+            subtitle: 'בעיה, הטרדה או ערעור',
+            accent: AppColors.sapphire,
+            onTap: () => context.push('/support'),
           ),
         ],
       ),
@@ -1139,12 +1180,16 @@ class _BioSection extends StatelessWidget {
 //  Technical Info Section
 // ═════════════════════════════════════════════════════════════════════════════
 
+/// One per app run, so the resend cooldown survives rebuilds.
+final _emailService = EmailVerificationService();
+
 class _TechnicalInfoSection extends StatelessWidget {
   final UserProfile profile;
   const _TechnicalInfoSection({required this.profile});
 
   @override
   Widget build(BuildContext context) {
+    final emailVerified = FirebaseAuth.instance.currentUser?.emailVerified ?? false;
     return AppCard(
       padding: EdgeInsets.zero,
       child: Theme(
@@ -1170,8 +1215,10 @@ class _TechnicalInfoSection extends StatelessWidget {
             const SizedBox(height: 10),
             _KeyValueRow(
               k: 'סטטוס אימייל',
-              v: profile.isVerified ? 'מאומת' : 'לא מאומת',
-              badgeColor: profile.isVerified
+              // AUTH-1: the email flag of the sign-in — not the provider
+              // identity flag (profile.isVerified), which is unrelated.
+              v: emailVerified ? 'מאומת' : 'לא מאומת',
+              badgeColor: emailVerified
                   ? AppColors.statusOpen
                   : const Color(0xFFFB7185),
             ),
@@ -1187,36 +1234,21 @@ class _TechnicalInfoSection extends StatelessWidget {
             _PrimaryOutlineButton(
               text: 'שלח/י אימייל אימות',
               icon: Icons.mark_email_read_rounded,
-              onTap: profile.isVerified
+              onTap: emailVerified
                   ? null
                   : () async {
-                      try {
-                        await FirebaseAuth.instance.currentUser
-                            ?.sendEmailVerification();
-                        if (!context.mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            behavior: SnackBarBehavior.floating,
-                            margin: const EdgeInsets.all(14),
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(16)),
-                            content: const Text('נשלח אימייל אימות ✅'),
-                            backgroundColor: AppColors.primary,
-                          ),
-                        );
-                      } catch (_) {
-                        if (!context.mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            behavior: SnackBarBehavior.floating,
-                            margin: const EdgeInsets.all(14),
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(16)),
-                            content: const Text('שגיאה בשליחה. נסה/י שוב.'),
-                            backgroundColor: const Color(0xFFB91C1C),
-                          ),
-                        );
-                      }
+                      final r = await _emailService.send();
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          behavior: SnackBarBehavior.floating,
+                          margin: const EdgeInsets.all(14),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16)),
+                          content: Text(r.message),
+                          backgroundColor: r.sent ? AppColors.primary : const Color(0xFFB91C1C),
+                        ),
+                      );
                     },
             ),
           ],

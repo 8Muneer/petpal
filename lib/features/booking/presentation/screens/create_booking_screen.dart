@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/utils/price_formatter.dart';
 import 'package:petpal/features/booking/data/models/booking_request_model.dart';
@@ -346,9 +347,13 @@ class _CreateBookingScreenState extends ConsumerState<CreateBookingScreen> {
       _snack('הבקשה נשלחה בהצלחה!', success: true);
       if (context.canPop()) context.pop();
       if (context.canPop()) context.pop();
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
-      _snack('שגיאה בשליחת הבקשה, נסה שוב');
+      // Phase D: refused for a restricted account, an unverified email, an
+      // unverified/suspended provider, or a block between the two.
+      _snack(e is FirebaseException && e.code == 'permission-denied'
+          ? trustDeniedMessage
+          : 'שגיאה בשליחת הבקשה, נסה שוב');
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
     }

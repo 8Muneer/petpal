@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:petpal/core/moderation/content_filter.dart';
 import 'package:petpal/features/feed/data/models/feed_comment_model.dart';
 import 'package:petpal/features/feed/data/models/feed_post_model.dart';
 
@@ -14,17 +15,32 @@ class FeedRemoteDatasource {
     return _postsRef.orderBy('createdAt', descending: true);
   }
 
+  /// STORE-4: posts/comments the server's content filter hid (`hidden`).
+  static bool isVisible(DocumentSnapshot doc) =>
+      (doc.data() as Map<String, dynamic>?)?['hidden'] != true;
+
   Stream<List<FeedPostModel>> watchPosts() {
     return _postsRef
         .orderBy('createdAt', descending: true)
         .snapshots()
-        .map((snap) =>
-            snap.docs.map((doc) => FeedPostModel.fromFirestore(doc)).toList());
+        .map((snap) => snap.docs
+            .where(isVisible)
+            .map((doc) => FeedPostModel.fromFirestore(doc))
+            .toList());
   }
 
   Future<String> createPost(Map<String, dynamic> data) async {
+    _screen(data['content']);
     final doc = await _postsRef.add(data);
     return doc.id;
+  }
+
+  /// STORE-4: refuse offensive text before it's sent (the server screens
+  /// again and hides hits).
+  static void _screen(Object? text) {
+    if (text is String && findBlockedTerms(text).isNotEmpty) {
+      throw const ContentBlockedException();
+    }
   }
 
   Future<void> toggleLike(String postId, String uid,
@@ -51,6 +67,7 @@ class FeedRemoteDatasource {
   // commentCount is maintained server-side by the onCommentCreate /
   // onCommentDelete Cloud Functions; firestore.rules reject client writes to it.
   Future<void> addComment(String postId, Map<String, dynamic> data) async {
+    _screen(data['text'] ?? data['content']);
     data['createdAt'] = FieldValue.serverTimestamp();
     await _postsRef.doc(postId).collection('comments').add(data);
   }
@@ -79,6 +96,7 @@ class FeedRemoteDatasource {
   }
 
   Future<void> updatePost(String postId, Map<String, dynamic> data) async {
+    _screen(data['content']);
     await _postsRef.doc(postId).update(data);
   }
 
@@ -99,6 +117,7 @@ class FeedRemoteDatasource {
         .orderBy('createdAt', descending: false)
         .snapshots()
         .map((snap) => snap.docs
+            .where(isVisible)
             .map((doc) => FeedCommentModel.fromFirestore(doc))
             .toList());
   }

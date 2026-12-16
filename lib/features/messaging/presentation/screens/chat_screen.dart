@@ -6,7 +6,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import 'package:petpal/core/moderation/content_filter.dart';
 import 'package:petpal/core/theme/app_theme.dart';
+import 'package:petpal/core/trust/trust_repository.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
+import 'package:petpal/features/trust/presentation/block_user.dart';
 import 'package:petpal/core/widgets/app_avatar.dart';
 import 'package:petpal/core/widgets/app_scaffold.dart';
 import 'package:petpal/core/widgets/report_content_dialog.dart';
@@ -41,6 +45,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   User? get _me => FirebaseAuth.instance.currentUser;
 
+  /// The other participant — from the route, or from the "uidA_uidB"
+  /// conversation id when the route didn't carry it.
+  String get _otherUid {
+    final given = widget.otherUid;
+    if (given != null && given.isNotEmpty) return given;
+    final me = _me?.uid;
+    return widget.conversationId.split('_').firstWhere((u) => u != me, orElse: () => '');
+  }
+
   @override
   void initState() {
     super.initState();
@@ -69,6 +82,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final me = _me;
     if (me == null) return;
 
+    // STORE-4: the server screens every message too (and hides hits); this
+    // tells the author before anything is sent.
+    if (findBlockedTerms(text).isNotEmpty) {
+      _showError(contentBlockedMessage);
+      return;
+    }
+
     setState(() => _sending = true);
     _ctrl.clear();
 
@@ -76,16 +96,51 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final profile = ref.read(currentUserProfileProvider).asData?.value;
     final myPhotoUrl = profile?.photoUrl ?? me.photoURL ?? '';
 
-    await ref.read(messagingDatasourceProvider).sendMessage(
-          conversationId: widget.conversationId,
-          senderId: me.uid,
-          senderName: me.displayName ?? me.email ?? 'משתמש',
-          senderPhotoUrl: myPhotoUrl,
-          text: text,
-        );
+    try {
+      await ref.read(messagingDatasourceProvider).sendMessage(
+            conversationId: widget.conversationId,
+            senderId: me.uid,
+            senderName: me.displayName ?? me.email ?? 'משתמש',
+            senderPhotoUrl: myPhotoUrl,
+            text: text,
+          );
+      _scrollToBottom();
+    } on FirebaseException catch (e) {
+      // Restore the draft so nothing typed is lost.
+      if (_ctrl.text.isEmpty) _ctrl.text = text;
+      _showError(e.code == 'permission-denied'
+          ? trustDeniedMessage
+          : 'שליחת ההודעה נכשלה. בדוק/י את החיבור ונסה/י שוב.');
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
 
-    setState(() => _sending = false);
-    _scrollToBottom();
+  void _showError(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(text),
+      backgroundColor: AppColors.error,
+      behavior: SnackBarBehavior.floating,
+    ));
+  }
+
+  Future<void> _onMenu(String action, bool blockedByMe) async {
+    final me = _me?.uid;
+    final other = _otherUid;
+    if (me == null || other.isEmpty) return;
+    switch (action) {
+      case 'block':
+        await confirmAndBlockUser(context, ref, otherUid: other, otherName: widget.otherName);
+      case 'unblock':
+        try {
+          await ref.read(trustRepositoryProvider).unblock(me, other);
+        } on FirebaseException catch (_) {
+          _showError('ביטול החסימה נכשל. נסה/י שוב.');
+        }
+      case 'report':
+        showReportDialog(context, targetId: other, type: ReportType.user);
+    }
   }
 
   Future<void> _deleteMessage(String messageId) async {
@@ -253,6 +308,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final myUid = _me?.uid ?? '';
     final myName = _me?.displayName ?? _me?.email ?? 'אני';
     final messagesAsync = ref.watch(messagesProvider(widget.conversationId));
+    final blockedByMe = (ref.watch(blockedUidsProvider).asData?.value ?? const <String>{}).contains(_otherUid);
 
     return AppScaffold(
       resizeToAvoidBottomInset: true,
@@ -307,6 +363,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               ),
                             ],
                           ),
+                        ),
+                        // STORE-4: block / unblock / report the other person.
+                        PopupMenuButton<String>(
+                          tooltip: 'אפשרויות',
+                          icon: const Icon(Icons.more_vert_rounded, color: AppColors.textPrimary),
+                          onSelected: (a) => _onMenu(a, blockedByMe),
+                          itemBuilder: (_) => [
+                            PopupMenuItem(
+                              value: blockedByMe ? 'unblock' : 'block',
+                              child: Text(blockedByMe ? 'ביטול חסימה' : 'חסימת משתמש/ת'),
+                            ),
+                            const PopupMenuItem(value: 'report', child: Text('דיווח על משתמש/ת')),
+                          ],
                         ),
                         // Back button (RTL: leftmost)
                         GestureDetector(
@@ -379,7 +448,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       final ts = msg['timestamp'] as Timestamp?;
                       final time = ts != null ? _formatTime(ts.toDate()) : '';
                       final msgId = msg['id'] as String? ?? '';
-                      final text = msg['text'] as String? ?? '';
+                      // STORE-4: hidden by the server's content filter.
+                      final text = msg['hidden'] == true
+                          ? 'הודעה זו הוסתרה עקב תוכן פוגעני'
+                          : msg['text'] as String? ?? '';
                       final senderName = isMe
                           ? myName
                           : (msg['senderName'] as String? ??
@@ -444,6 +516,31 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             ),
 
             // ── Input bar ───────────────────────────────────────────────────
+            // STORE-4: no composer while the other person is blocked.
+            if (blockedByMe)
+              SafeArea(
+                top: false,
+                child: Container(
+                  width: double.infinity,
+                  color: AppColors.surface,
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.block_rounded, color: AppColors.error, size: 20),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text('חסמת את המשתמש/ת. לא ניתן לשלוח הודעות.',
+                            style: TextStyle(color: AppColors.textSecondary)),
+                      ),
+                      TextButton(
+                        onPressed: () => _onMenu('unblock', true),
+                        child: const Text('ביטול חסימה'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
             SafeArea(
               top: false,
               child: Container(

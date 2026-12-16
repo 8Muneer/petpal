@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_storage/firebase_storage.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:go_router/go_router.dart';
 
@@ -56,8 +56,7 @@ class _SignupScreenState extends State<SignupScreen>
 
   final _auth              = FirebaseAuth.instance;
   final _usersRef          = FirebaseFirestore.instance.collection('users');
-  final _verificationsRef  = FirebaseFirestore.instance.collection('verification_requests');
-  final _idPhotoService    = IdPhotoService(storage: FirebaseStorage.instance);
+  final _idPhotoService    = IdPhotoService();
 
   @override
   void initState() {
@@ -270,21 +269,14 @@ class _SignupScreenState extends State<SignupScreen>
   /// Returns false (instead of throwing) so the caller can offer a retry.
   Future<bool> _submitVerification(String uid) async {
     try {
-      // Storage paths, not download URLs (PRIV-2).
-      final idPhotoPath = await _idPhotoService.uploadIdPhoto(uid, _idPhoto!);
-      final selfiePath  = await _idPhotoService.uploadSelfiePhoto(uid, _selfie!);
-      await _verificationsRef.add({
-        'userId':      uid,
-        'userName':    _nameCtrl.text.trim(),
-        'status':      'pending',
-        // Typed fields let the admin review label each photo; `documents`
-        // is kept for back-compat with the older untyped reader.
-        'idPhotoPath': idPhotoPath,
-        'selfiePath':  selfiePath,
-        'documents':   [idPhotoPath, selfiePath],
-        'requestedAt': FieldValue.serverTimestamp(),
-      });
+      // Phase D: one callable stores both photos (no download token is ever
+      // created) and files the pending request.
+      await _idPhotoService.submitVerification(_idPhoto!, _selfie!);
       return true;
+    } on FirebaseFunctionsException catch (e) {
+      // Already filed (e.g. a retry after a lost response) — nothing to redo.
+      final reason = e.details is Map ? (e.details as Map)['reason'] : null;
+      return reason == 'already_pending';
     } catch (_) {
       return false;
     }
@@ -296,7 +288,7 @@ class _SignupScreenState extends State<SignupScreen>
     _pendingVerificationUid = null;
     await _auth.signOut();
     if (!mounted) return;
-    _snack('החשבון נוצר בהצלחה! אנא התחבר/י כדי להמשיך 🎉');
+    _snack('החשבון נוצר בהצלחה! שלחנו קישור לאימות כתובת האימייל — אנא אמת/י אותה והתחבר/י 🎉');
     context.go('/login');
   }
 
@@ -387,6 +379,10 @@ class _SignupScreenState extends State<SignupScreen>
             'createdAt':         FieldValue.serverTimestamp(),
           }, SetOptions(merge: true));
         } catch (_) {}
+
+        // AUTH-1: messaging, bookings, posts and offers need a verified
+        // email. Sent now; the app offers a resend (rate limited) later.
+        try { await cred.user?.sendEmailVerification(); } catch (_) {}
 
         if (!_isPetOwner && !await _submitVerification(uid)) {
           // Stay signed in on this screen so the button can retry.

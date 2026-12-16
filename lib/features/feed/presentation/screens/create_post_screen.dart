@@ -8,6 +8,8 @@ import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:petpal/core/moderation/content_filter.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/widgets/app_avatar.dart';
 import 'package:petpal/features/feed/domain/entities/feed_post.dart';
@@ -101,6 +103,11 @@ class _CreatePostScreenState extends ConsumerState<CreatePostScreen> {
   Future<void> _publish() async {
     final content = _contentController.text.trim();
     if (content.isEmpty) return;
+    // STORE-4: check before uploading any images.
+    if (findBlockedTerms(content).isNotEmpty) {
+      _showSnack(contentBlockedMessage, isError: true);
+      return;
+    }
     setState(() => _isPublishing = true);
 
     try {
@@ -173,7 +180,12 @@ class _CreatePostScreenState extends ConsumerState<CreatePostScreen> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _isPublishing = false);
-      _showSnack(_isEditMode ? 'שגיאה בעדכון הפוסט' : 'שגיאה בפרסום הפוסט',
+      _showSnack(
+          e is ContentBlockedException
+              ? contentBlockedMessage
+              : e is FirebaseException && e.code == 'permission-denied'
+                  ? trustDeniedMessage
+                  : (_isEditMode ? 'שגיאה בעדכון הפוסט' : 'שגיאה בפרסום הפוסט'),
           isError: true);
     }
   }

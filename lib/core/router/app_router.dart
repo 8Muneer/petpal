@@ -61,6 +61,10 @@ import 'package:petpal/features/admin/presentation/screens/moderation_queue_scre
 import 'package:petpal/features/admin/presentation/screens/user_directory_screen.dart';
 import 'package:petpal/features/notifications/presentation/screens/notifications_screen.dart';
 import 'package:petpal/features/notifications/presentation/widgets/notification_shell.dart';
+import 'package:petpal/features/trust/presentation/block_user.dart';
+import 'package:petpal/features/trust/presentation/contact_support_screen.dart';
+import 'package:petpal/features/trust/presentation/provider_verification_screen.dart';
+import 'package:petpal/features/admin/presentation/screens/support_requests_screen.dart';
 
 class AppRouter {
   static final GoRouter router = GoRouter(
@@ -390,6 +394,26 @@ class AppRouter {
       GoRoute(
         path: '/admin/users',
         builder: (context, state) => const UserDirectoryScreen(),
+      ),
+      // STORE-4: contact support (also for suspended/banned users) and the
+      // user's block list.
+      GoRoute(
+        path: '/support',
+        builder: (context, state) => ContactSupportScreen(
+          initialCategory: state.uri.queryParameters['category'],
+        ),
+      ),
+      GoRoute(
+        path: '/profile/verification',
+        builder: (context, state) => const ProviderVerificationScreen(),
+      ),
+      GoRoute(
+        path: '/profile/blocked',
+        builder: (context, state) => const BlockedUsersScreen(),
+      ),
+      GoRoute(
+        path: '/admin/support',
+        builder: (context, state) => const SupportRequestsScreen(),
       ),
       GoRoute(
         path: '/notifications',

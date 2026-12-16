@@ -2,8 +2,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cloud_functions/cloud_functions.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/features/admin/data/repositories/admin_repository.dart';
@@ -121,20 +121,43 @@ class VerificationDetailDialog extends ConsumerWidget {
 
   void _handleAction(BuildContext context, WidgetRef ref, String status) async {
     final adminRepo = ref.read(adminRepositoryProvider);
-    final adminId = FirebaseAuth.instance.currentUser?.uid ?? '';
+    String? notes;
+    if (status == 'rejected') {
+      // The provider sees this reason in the rejection notification.
+      final ctrl = TextEditingController();
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('סיבת הדחייה'),
+          content: TextField(
+            controller: ctrl,
+            maxLength: 500,
+            maxLines: 3,
+            decoration: const InputDecoration(hintText: 'למשל: התמונה מטושטשת, הפנים לא תואמות לתעודה'),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('ביטול')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('דחייה')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+      notes = ctrl.text.trim();
+    }
 
     try {
-      await adminRepo.updateVerificationStatus(
+      // Phase D: decided by the reviewVerificationRequest Cloud Function
+      // (transactional, audited, notifies the provider in Hebrew).
+      await adminRepo.reviewVerification(
         requestId: request.id,
-        userId: request.userId,
-        status: status,
-        adminId: adminId,
+        decision: status == 'approved' ? 'approve' : 'reject',
+        notes: notes,
       );
       if (context.mounted) Navigator.of(context).pop();
     } catch (e) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error updating status: $e')),
+          SnackBar(content: Text(callableErrorMessage(e, fallback: 'עדכון הבקשה נכשל. נסה/י שוב.'))),
         );
       }
     }

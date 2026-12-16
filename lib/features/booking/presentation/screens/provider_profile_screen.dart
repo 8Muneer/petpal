@@ -1,6 +1,8 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:petpal/core/widgets/app_card.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
+import 'package:petpal/features/trust/presentation/block_user.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -98,6 +100,16 @@ class _ProviderProfileScreenState extends ConsumerState<ProviderProfileScreen> {
           'otherUid': _providerUid,
         });
       }
+    } on FirebaseException catch (e) {
+      // Phase D: refused for a restricted account, an unverified email or a
+      // block between the two (firestore.rules).
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(e.code == 'permission-denied'
+              ? trustDeniedMessage
+              : 'פתיחת השיחה נכשלה. נסה/י שוב.'),
+        ));
+      }
     } finally {
       if (mounted) setState(() => _chatLoading = false);
     }
@@ -152,6 +164,27 @@ class _ProviderProfileScreenState extends ConsumerState<ProviderProfileScreen> {
       actions: isOwnProfile
           ? null
           : [
+              // STORE-4: block this provider (hides them, stops contact).
+              Padding(
+                padding: const EdgeInsets.all(8),
+                child: GestureDetector(
+                  onTap: () async {
+                    if (currentUserUid == null || currentUserUid.isEmpty) return;
+                    final blocked = await confirmAndBlockUser(context, ref,
+                        otherUid: _providerUid, otherName: _providerName);
+                    if (blocked && context.mounted) context.pop();
+                  },
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.9),
+                      shape: BoxShape.circle,
+                    ),
+                    padding: const EdgeInsets.all(8),
+                    child: const Icon(Icons.block_rounded, color: AppColors.prussianBlue3, size: 20,
+                        semanticLabel: 'חסימה'),
+                  ),
+                ),
+              ),
               Padding(
                 padding: const EdgeInsets.all(8),
                 child: GestureDetector(
