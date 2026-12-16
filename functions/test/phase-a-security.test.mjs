@@ -34,7 +34,9 @@ async function check(name, fn) {
   }
 }
 
-const db = (uid) => testEnv.authenticatedContext(uid).firestore();
+// Phase D (AUTH-1): signed-in test users have a verified email unless a test
+// says otherwise; writers also need a profile (restriction state lives there).
+const db = (uid) => testEnv.authenticatedContext(uid, { email_verified: true }).firestore();
 const store = (uid, claims = {}) => testEnv.authenticatedContext(uid, claims).storage();
 const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
 const asImage = { contentType: 'image/jpeg' };
@@ -44,6 +46,7 @@ await testEnv.withSecurityRulesDisabled(async (context) => {
   await setDoc(doc(d, 'users/admin1'), { role: 'admin', name: 'Admin' });
   await setDoc(doc(d, 'users/alice'), { role: 'petOwner', name: 'Alice', isActive: true });
   await setDoc(doc(d, 'users/bob'), { role: 'petOwner', name: 'Bob', isActive: false });
+  await setDoc(doc(d, 'users/carol'), { role: 'petOwner', name: 'Carol' });
 });
 
 // ── SEC-1 partial containment: get one profile yes, list the collection no ──
@@ -257,8 +260,10 @@ await check('[C] demo cleanup: admin deletes a demo user\'s private doc; not a r
   await assertSucceeds(deleteDoc(doc(db('admin1'), 'users/seed_owner_x/private/account')));
   await assertFails(deleteDoc(doc(db('admin1'), 'users/newu/private/account')));
 });
-await check('[C] verification requests store Storage paths (PRIV-2)', async () => {
-  await assertSucceeds(setDoc(doc(db('provP'), 'verification_requests/vp1'), {
+// Phase D: requests (with Storage paths, PRIV-2) are written by the
+// submitProviderVerification callable; a client create is denied.
+await check('[C] clients cannot create verification requests (Phase D: callable only)', async () => {
+  await assertFails(setDoc(doc(db('provP'), 'verification_requests/vp1'), {
     userId: 'provP', userName: 'P', status: 'pending', idPhotoPath: 'id_photos/provP',
     selfiePath: 'selfie_photos/provP', documents: ['id_photos/provP', 'selfie_photos/provP'], requestedAt: serverTimestamp() }));
 });
@@ -318,22 +323,22 @@ await check('[A4] cannot create a post with a fake comment count', async () => {
   }));
 });
 await check('[A4] another user likes the post (own uid only)', async () => {
-  await assertSucceeds(updateDoc(doc(db('bob'), 'posts/p1'), { likes: arrayUnion('bob') }));
+  await assertSucceeds(updateDoc(doc(db('carol'), 'posts/p1'), { likes: arrayUnion('carol') }));
 });
 await check('[A4] liking twice is a harmless no-op', async () => {
-  await assertSucceeds(updateDoc(doc(db('bob'), 'posts/p1'), { likes: arrayUnion('bob') }));
+  await assertSucceeds(updateDoc(doc(db('carol'), 'posts/p1'), { likes: arrayUnion('carol') }));
 });
 await check('[A4] cannot add someone else\'s like', async () => {
   await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { likes: arrayUnion('carol') }));
 });
 await check('[A4] cannot remove someone else\'s like', async () => {
-  await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { likes: arrayRemove('bob') }));
+  await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { likes: arrayRemove('carol') }));
 });
 await check('[A4] cannot wipe all likes', async () => {
   await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { likes: [] }));
 });
 await check('[A4] another user unlikes (own uid only)', async () => {
-  await assertSucceeds(updateDoc(doc(db('bob'), 'posts/p1'), { likes: arrayRemove('bob') }));
+  await assertSucceeds(updateDoc(doc(db('carol'), 'posts/p1'), { likes: arrayRemove('carol') }));
 });
 await check('[A4] non-author cannot set the comment count', async () => {
   await assertFails(updateDoc(doc(db('mallory'), 'posts/p1'), { commentCount: 500 }));
@@ -355,8 +360,8 @@ await check('[A4] clients cannot forge or read comment-counter markers', async (
   await assertFails(getDoc(doc(db('alice'), 'posts/p1/countedComments/fake1')));
 });
 await check('[A4] any user can still comment', async () => {
-  await assertSucceeds(addDoc(collection(db('bob'), 'posts/p1/comments'), {
-    authorUid: 'bob', text: 'nice', createdAt: serverTimestamp(),
+  await assertSucceeds(addDoc(collection(db('carol'), 'posts/p1/comments'), {
+    authorUid: 'carol', text: 'nice', createdAt: serverTimestamp(),
   }));
 });
 
@@ -368,9 +373,11 @@ await check('[A5] banned user cannot reactivate themselves', async () => {
 await check('[A5] user cannot change their own isActive at all', async () => {
   await assertFails(updateDoc(doc(db('alice'), 'users/alice'), { isActive: false }));
 });
-await check('[A5] admin can still ban and unban', async () => {
-  await assertSucceeds(updateDoc(doc(db('admin1'), 'users/bob'), { isActive: true }));
-  await assertSucceeds(updateDoc(doc(db('admin1'), 'users/bob'), { isActive: false }));
+// Phase D: banning/unbanning moved to the setUserRestriction callable
+// (audited; tested in phase-d.test.js) — no client write, not even an admin's.
+await check('[A5] admin client ban/unban writes are denied (Phase D: setUserRestriction only)', async () => {
+  await assertFails(updateDoc(doc(db('admin1'), 'users/bob'), { isActive: true }));
+  await assertFails(updateDoc(doc(db('admin1'), 'users/alice'), { isActive: false }));
 });
 await check('[A5] user cannot mark their own doc as mock', async () => {
   await assertFails(updateDoc(doc(db('alice'), 'users/alice'), { isMock: true }));
@@ -409,8 +416,8 @@ await check('[A6] cannot create a conversation with yourself twice', async () =>
   await assertFails(setDoc(doc(db('alice'), 'conversations/alice_alice'), convo('alice', 'alice')));
 });
 await check('[A6] participants can still message each other', async () => {
-  await assertSucceeds(addDoc(collection(db('bob'), 'conversations/alice_bob/messages'), {
-    senderId: 'bob', text: 'hey', timestamp: serverTimestamp(),
+  await assertSucceeds(addDoc(collection(db('alice'), 'conversations/alice_bob/messages'), {
+    senderId: 'alice', text: 'hey', timestamp: serverTimestamp(),
   }));
 });
 

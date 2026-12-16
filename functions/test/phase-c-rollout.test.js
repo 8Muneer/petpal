@@ -51,9 +51,17 @@ async function main() {
     firestore: { rules: fs.readFileSync(path.join(root, 'firestore.rules'), 'utf8'), host: '127.0.0.1', port: 8080 },
   });
   const storageAs = (uid, claims = {}) => env.authenticatedContext(uid, claims).storage(`gs://${BUCKET}`);
+  // Phase D: clients can no longer write verification photos (the
+  // submitProviderVerification callable stores them, token-free). A client
+  // upload from before Phase D — which got a bearer token automatically — is
+  // reproduced with rules disabled; the token cleanup must still handle it.
+  const legacyUpload = (p) => env.withSecurityRulesDisabled((c) =>
+    uploadBytes(ref(c.storage(`gs://${BUCKET}`), p), JPEG, { contentType: 'image/jpeg' }));
 
   // ── Verification photos: what a client upload exposes ─────────────────────
-  await uploadBytes(ref(storageAs('provX'), 'id_photos/provX'), JPEG, { contentType: 'image/jpeg' });
+  report('Phase D: a client can no longer upload a verification photo at all',
+    await denied(uploadBytes(ref(storageAs('provX'), 'id_photos/provX'), JPEG, { contentType: 'image/jpeg' })));
+  await legacyUpload('id_photos/provX');
   const autoToken = await tokensOf('id_photos/provX');
   report('premise: a client upload gets a bearer download token automatically', autoToken.length > 0);
   report('premise: an ordinary signed-in user cannot read the file or mint a URL',
@@ -86,7 +94,7 @@ async function main() {
   await db().doc('users/provX').set({ role: 'serviceProvider', name: 'P' });
   await db().doc('verification_requests/reqX').set({ userId: 'provX', status: 'pending',
     idPhotoPath: 'id_photos/provX', selfiePath: 'selfie_photos/provX' });
-  await uploadBytes(ref(storageAs('provX'), 'selfie_photos/provX'), JPEG, { contentType: 'image/jpeg' });
+  await legacyUpload('selfie_photos/provX');
   await onUpload((await bucket().file('selfie_photos/provX').getMetadata())[0]);
   const shown = await viewImage({ requestId: 'reqX', kind: 'id' }, freshCtx('admin1'));
   report('admin gets the ID image bytes through getVerificationImage',
@@ -119,15 +127,15 @@ async function main() {
       return (await accounts.rewriteWithoutDownloadTokens(bucket().file('id_photos/provX'))) === 'revoked' &&
         (await tokensOf('id_photos/provX')) === '';
     })());
-  await uploadBytes(ref(storageAs('provX'), 'selfie_photos/provX'), JPEG, { contentType: 'image/jpeg' });
+  await legacyUpload('selfie_photos/provX');
   await onUpload((await bucket().file('selfie_photos/provX').getMetadata())[0]);
   report('selfie uploads are covered too', (await tokensOf('selfie_photos/provX')) === '');
   await uploadBytes(ref(storageAs('provX'), 'profile_images/provX'), JPEG, { contentType: 'image/jpeg' });
   await onUpload((await bucket().file('profile_images/provX').getMetadata())[0]);
   report('other images (profile photos, which the app links by URL) are not touched',
     (await tokensOf('profile_images/provX')).length > 0);
-  report('resubmission works: the owner can upload a new ID photo over the stripped one',
-    !(await denied(uploadBytes(ref(storageAs('provX'), 'id_photos/provX'), JPEG, { contentType: 'image/jpeg' }))));
+  report('Phase D: resubmission goes through submitProviderVerification — a client overwrite is refused',
+    await denied(uploadBytes(ref(storageAs('provX'), 'id_photos/provX'), JPEG, { contentType: 'image/jpeg' })));
 
   // ── Legacy app: client-side account deletion now completes ────────────────
   // Old builds: delete own posts, then the profile doc, then the Auth user.

@@ -1,7 +1,13 @@
 // End-to-end provider verification flow against the real firestore.rules +
-// storage.rules, mirroring what signup_screen.dart and AdminRepository do:
-// signup -> ID + live selfie upload -> pending request -> admin approve /
-// reject. Run with `npm run test:flow` from functions/, or `npm test`.
+// storage.rules: signup -> ID + live selfie -> pending request -> admin
+// approve / reject. Run with `npm run test:flow` from functions/, or `npm test`.
+//
+// Phase D: the photos and the request are written by the
+// submitProviderVerification callable and decisions by
+// reviewVerificationRequest (both Admin SDK). Here those server writes are
+// reproduced with rules disabled, and every client path that used to do them
+// is checked to be denied; the callables themselves are tested against the
+// emulators in phase-d.test.js.
 
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
 import { readFileSync } from 'fs';
@@ -67,28 +73,43 @@ async function signupProvider(uid, name, { failFirstUpload = false } = {}) {
     await assertFails(uploadBytes(ref(storage, `selfie_photos/${uid}`), jpeg, { contentType: 'text/plain' }));
   }
 
-  await uploadBytes(ref(storage, `id_photos/${uid}`), jpeg, asImage);
-  await uploadBytes(ref(storage, `selfie_photos/${uid}`), jpeg, asImage);
   // PRIV-2: Storage paths, never download URLs.
   const idPhotoPath = `id_photos/${uid}`;
   const selfiePath = `selfie_photos/${uid}`;
-  const reqRef = await addDoc(collection(db, 'verification_requests'), {
+  const request = {
     userId: uid, userName: name, status: 'pending',
     idPhotoPath, selfiePath, documents: [idPhotoPath, selfiePath],
     requestedAt: serverTimestamp(),
+  };
+  // Phase D: the old client path is closed — no client upload (no download
+  // token is ever minted) and no client-created request.
+  await assertFails(uploadBytes(ref(storage, idPhotoPath), jpeg, asImage));
+  await assertFails(uploadBytes(ref(storage, selfiePath), jpeg, asImage));
+  await assertFails(addDoc(collection(db, 'verification_requests'), request));
+
+  // What submitProviderVerification writes (Admin SDK).
+  let id;
+  await testEnv.withSecurityRulesDisabled(async (server) => {
+    await uploadBytes(ref(server.storage(), idPhotoPath), jpeg, asImage);
+    await uploadBytes(ref(server.storage(), selfiePath), jpeg, asImage);
+    id = (await addDoc(collection(server.firestore(), 'verification_requests'), request)).id;
   });
-  return reqRef.id;
+  return id;
 }
 
-// Same batch as AdminRepository.updateVerificationStatus.
+// The pre-Phase-D AdminRepository batch is denied; reviewVerificationRequest
+// (Admin SDK) makes the same writes.
 async function adminResolve(requestId, userId, status, notes) {
-  const db = admin.firestore();
-  const batch = writeBatch(db);
-  batch.update(doc(db, `verification_requests/${requestId}`), {
-    status, notes, reviewedBy: 'admin1', resolvedAt: serverTimestamp(),
-  });
-  if (status === 'approved') batch.update(doc(db, `users/${userId}`), { isVerified: true });
-  await batch.commit();
+  const write = (db) => {
+    const batch = writeBatch(db);
+    batch.update(doc(db, `verification_requests/${requestId}`), {
+      status, notes, reviewedBy: 'admin1', resolvedAt: serverTimestamp(),
+    });
+    if (status === 'approved') batch.update(doc(db, `users/${userId}`), { isVerified: true });
+    return batch.commit();
+  };
+  await assertFails(write(admin.firestore()));
+  await testEnv.withSecurityRulesDisabled((server) => write(server.firestore()));
 }
 
 let approveId;
