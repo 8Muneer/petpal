@@ -138,7 +138,13 @@ class _CreateWalkServiceScreenState
     } catch (e) {
       if (!mounted) return;
       setState(() => _isPublishing = false);
-      _showSnack('שגיאה בשמירת השירות', isError: true);
+      // Phase D: only verified, active providers with a verified email
+      // can publish (firestore.rules).
+      _showSnack(
+          e is FirebaseException && e.code == 'permission-denied'
+              ? 'לא ניתן לפרסם שירות כרגע. פרסום שירותים זמין לנותני שירות מאומתים בלבד — ניתן לבדוק את סטטוס האימות בפרופיל.'
+              : 'שגיאה בשמירת השירות',
+          isError: true);
     }
   }
 

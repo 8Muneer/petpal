@@ -67,9 +67,10 @@ await check('isMock-branch create by an ADMIN is allowed (seed_service.dart runs
   await assertSucceeds(setDoc(doc(db, 'users/mockUser1'), { role: 'serviceProvider', isMock: true }));
 });
 
-await check('admin updates another user\'s isActive (moderation)', async () => {
+// Phase D: suspension/ban is server-only (setUserRestriction callable, audited).
+await check('admin client write of another user\'s isActive is denied (Phase D: setUserRestriction only)', async () => {
   const db = testEnv.authenticatedContext('admin1').firestore();
-  await assertSucceeds(updateDoc(doc(db, 'users/target1'), { isActive: false }));
+  await assertFails(updateDoc(doc(db, 'users/target1'), { isActive: false }));
 });
 
 await check('admin direct role write to another user\'s doc is denied (must use setUserRole)', async () => {
@@ -121,9 +122,10 @@ await testEnv.withSecurityRulesDisabled(async (context) => {
   await setDoc(doc(context.firestore(), 'verification_requests/v1'), { userId: 'owner1', status: 'pending' });
 });
 
-await check('user creates own verification_request', async () => {
+// Phase D: requests are created by the submitProviderVerification callable only.
+await check('client create of own verification_request is denied (Phase D: callable only)', async () => {
   const db = testEnv.authenticatedContext('owner1').firestore();
-  await assertSucceeds(setDoc(doc(db, 'verification_requests/v2'), { userId: 'owner1', status: 'pending' }));
+  await assertFails(setDoc(doc(db, 'verification_requests/v2'), { userId: 'owner1', status: 'pending' }));
 });
 
 await check('user reads own verification_request', async () => {
@@ -141,9 +143,10 @@ await check('admin reads any verification_request', async () => {
   await assertSucceeds(getDoc(doc(db, 'verification_requests/v1')));
 });
 
-await check('admin updates verification_request status', async () => {
+// Phase D: decisions go through reviewVerificationRequest (transactional, audited).
+await check('admin client update of verification_request status is denied (Phase D: callable only)', async () => {
   const db = testEnv.authenticatedContext('admin1').firestore();
-  await assertSucceeds(updateDoc(doc(db, 'verification_requests/v1'), { status: 'approved', reviewedBy: 'admin1' }));
+  await assertFails(updateDoc(doc(db, 'verification_requests/v1'), { status: 'approved', reviewedBy: 'admin1' }));
 });
 
 // ── verification_requests: liveness hardening ───────────────────────────────
@@ -155,9 +158,9 @@ await testEnv.withSecurityRulesDisabled(async (context) => {
   });
 });
 
-await check('provider creates a full liveness request (exact signup payload)', async () => {
+await check('the old client signup payload is denied (Phase D: submitProviderVerification only)', async () => {
   const db = testEnv.authenticatedContext('provider1').firestore();
-  await assertSucceeds(setDoc(doc(db, 'verification_requests/v4'), {
+  await assertFails(setDoc(doc(db, 'verification_requests/v4'), {
     userId: 'provider1', userName: 'Dana', status: 'pending',
     idPhotoUrl: 'https://x/id', selfieUrl: 'https://x/selfie',
     documents: ['https://x/id', 'https://x/selfie'],
@@ -165,9 +168,9 @@ await check('provider creates a full liveness request (exact signup payload)', a
   }));
 });
 
-await check('legacy request shape (no typed fields) is still accepted', async () => {
+await check('legacy client request shape is denied too (Phase D)', async () => {
   const db = testEnv.authenticatedContext('provider1').firestore();
-  await assertSucceeds(setDoc(doc(db, 'verification_requests/v5'), {
+  await assertFails(setDoc(doc(db, 'verification_requests/v5'), {
     userId: 'provider1', status: 'pending', documents: ['https://x/id'], requestedAt: new Date(),
   }));
 });
@@ -209,7 +212,8 @@ await check('admin can still query the pending queue', async () => {
   await assertSucceeds(getDocs(query(collection(db, 'verification_requests'), where('status', '==', 'pending'))));
 });
 
-await check('admin approve batch (request + users.isVerified) succeeds', async () => {
+// Phase D: approval goes through reviewVerificationRequest (phase-d.test.js).
+await check('the old admin client approve batch (request + users.isVerified) is denied (Phase D)', async () => {
   await testEnv.withSecurityRulesDisabled(async (context) => {
     await setDoc(doc(context.firestore(), 'users/provider1'), { role: 'serviceProvider', name: 'Dana' });
   });
@@ -219,7 +223,7 @@ await check('admin approve batch (request + users.isVerified) succeeds', async (
     status: 'approved', notes: 'ok', reviewedBy: 'admin1', resolvedAt: new Date(),
   });
   batch.update(doc(db, 'users/provider1'), { isVerified: true });
-  await assertSucceeds(batch.commit());
+  await assertFails(batch.commit());
 });
 
 await check('provider cannot set their own isVerified', async () => {
@@ -259,9 +263,18 @@ await testEnv.withSecurityRulesDisabled(async (context) => {
   await setDoc(doc(context.firestore(), 'reports/r1'), { reporterId: 'owner1', status: 'open' });
 });
 
-await check('user creates own report', async () => {
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  // Phase D: writers need a profile (restriction/email state lives there).
+  for (const uid of ['owner1', 'rando']) {
+    await setDoc(doc(context.firestore(), `users/${uid}`), { role: 'petOwner', name: uid, emailVerificationExempt: true });
+  }
+});
+
+await check('user creates own report (deterministic id, clean shape)', async () => {
   const db = testEnv.authenticatedContext('owner1').firestore();
-  await assertSucceeds(setDoc(doc(db, 'reports/r2'), { reporterId: 'owner1', status: 'open' }));
+  await assertSucceeds(setDoc(doc(db, 'reports/post_r2target_owner1'), {
+    reporterId: 'owner1', status: 'open', type: 'post', targetId: 'r2target', reason: 'spam', createdAt: new Date(),
+  }));
 });
 
 await check('user cannot create a report claiming someone else as reporter', async () => {

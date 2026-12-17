@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import 'package:petpal/core/moderation/content_filter.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/widgets/app_card.dart';
 import 'package:petpal/core/widgets/app_scaffold.dart';
@@ -57,7 +59,7 @@ class _PostDetailScreenState extends ConsumerState<PostDetailScreen> {
 
       _commentController.clear();
       if (mounted) FocusScope.of(context).unfocus();
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -65,7 +67,11 @@ class _PostDetailScreenState extends ConsumerState<PostDetailScreen> {
           margin: const EdgeInsets.all(14),
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          content: const Text('שגיאה בשליחת התגובה'),
+          content: Text(e is ContentBlockedException
+              ? contentBlockedMessage
+              : e is FirebaseException && e.code == 'permission-denied'
+                  ? trustDeniedMessage
+                  : 'שגיאה בשליחת התגובה'),
           backgroundColor: AppColors.error,
         ),
       );

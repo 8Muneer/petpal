@@ -2,6 +2,8 @@ import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:petpal/core/theme/app_theme.dart';
+import 'package:petpal/core/trust/account_restriction.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/features/admin/data/repositories/admin_repository.dart';
 import 'package:petpal/features/admin/presentation/widgets/admin_theme.dart';
 
@@ -239,25 +241,144 @@ class _UserDirectoryScreenState extends ConsumerState<UserDirectoryScreen> {
     if (action == 'make_admin') return _confirmPromote(user);
     if (action == 'revoke_admin') return _confirmRevoke(user);
 
-    final adminRepo = ref.read(adminRepositoryProvider);
-    final uid = user['uid'] as String;
-    final isActive = user['isActive'] ?? true;
+    if (action == 'restrict') return _restrictDialog(user);
+    if (action == 'lift') return _runRestriction(user, action: 'lift');
+    if (action == 'revoke_verification') return _confirmRevokeVerification(user);
+  }
+
+  /// SAFE-1: suspend for N days or ban, with a reason (audited server-side).
+  Future<void> _restrictDialog(Map<String, dynamic> user) async {
+    String kind = 'suspend';
+    int days = 7;
+    String reason = restrictionReasonCodes.first;
+    final note = TextEditingController();
+    final name = (user['name'] as String?)?.trim();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, set) => AlertDialog(
+          title: Text('הגבלת ${name == null || name.isEmpty ? 'משתמש/ת' : name}'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'suspend', label: Text('השעיה')),
+                    ButtonSegment(value: 'ban', label: Text('השבתה')),
+                  ],
+                  selected: {kind},
+                  onSelectionChanged: (v) => set(() => kind = v.first),
+                ),
+                if (kind == 'suspend') ...[
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<int>(
+                    initialValue: days,
+                    decoration: const InputDecoration(labelText: 'משך'),
+                    items: const [
+                      DropdownMenuItem(value: 1, child: Text('יום אחד')),
+                      DropdownMenuItem(value: 3, child: Text('3 ימים')),
+                      DropdownMenuItem(value: 7, child: Text('שבוע')),
+                      DropdownMenuItem(value: 30, child: Text('30 ימים')),
+                      DropdownMenuItem(value: 90, child: Text('90 ימים')),
+                    ],
+                    onChanged: (v) => set(() => days = v ?? days),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: reason,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'סיבה (מוצגת למשתמש/ת)'),
+                  items: [
+                    for (final c in restrictionReasonCodes)
+                      DropdownMenuItem(value: c, child: Text(restrictionReasonHe(c))),
+                  ],
+                  onChanged: (v) => set(() => reason = v ?? reason),
+                ),
+                TextField(
+                  controller: note,
+                  maxLength: 500,
+                  maxLines: 2,
+                  decoration: const InputDecoration(labelText: 'הערה פנימית (נשמרת ביומן)'),
+                ),
+                const Text(
+                  'ההגבלה נכנסת לתוקף מיד: פרסומים, הודעות, הזמנות והצעות נחסמים, '
+                  'שירותים פעילים מוסתרים והזמנות פתוחות מבוטלות.',
+                  style: TextStyle(fontSize: 12, color: AdminColors.inkMuted),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('ביטול')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: AppColors.error),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(kind == 'ban' ? 'השבתה' : 'השעיה'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    await _runRestriction(user, action: kind, days: kind == 'suspend' ? days : null, reasonCode: reason, note: note.text);
+  }
+
+  Future<void> _runRestriction(Map<String, dynamic> user,
+      {required String action, int? days, String? reasonCode, String? note}) async {
     try {
-      switch (action) {
-        case 'toggle_status':
-          await adminRepo.updateUserStatus(uid, !isActive);
-          break;
-      }
+      await ref.read(adminRepositoryProvider).setUserRestriction(
+          targetUid: user['uid'] as String, action: action, days: days, reasonCode: reasonCode, note: note);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('הפעולה בוצעה')),
+          SnackBar(content: Text(action == 'lift' ? 'ההגבלה הוסרה' : 'ההגבלה הופעלה')),
         );
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('שגיאה: $e')),
+          SnackBar(content: Text(_restrictionError(e))),
         );
+      }
+    }
+  }
+
+  String _restrictionError(Object e) {
+    if (e is FirebaseFunctionsException) {
+      final reason = e.details is Map ? (e.details as Map)['reason'] : null;
+      if (reason == 'target_admin') return 'לא ניתן להגביל מנהל/ת. יש להסיר קודם את הרשאת הניהול.';
+      if (reason == 'self') return 'לא ניתן להגביל את החשבון שלך.';
+    }
+    return callableErrorMessage(e, fallback: 'הפעולה נכשלה. נסה/י שוב.');
+  }
+
+  /// SAFE-2: withdraw a provider's verification (e.g. a forged document).
+  Future<void> _confirmRevokeVerification(Map<String, dynamic> user) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('ביטול אימות נותן/ת שירות'),
+        content: const Text('השירותים של נותן/ת השירות יוסתרו, הצעות ממתינות יימחקו והזמנות פתוחות יבוטלו. '
+            'ניתן יהיה להגיש בקשת אימות חדשה.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('ביטול')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('ביטול האימות')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await ref.read(adminRepositoryProvider)
+          .reviewVerification(targetUid: user['uid'] as String, decision: 'revoke');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('האימות בוטל')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(callableErrorMessage(e, fallback: 'הפעולה נכשלה. נסה/י שוב.'))));
       }
     }
   }
@@ -281,8 +402,9 @@ class _UserRow extends StatelessWidget {
     final name = (user['name'] as String?)?.trim();
     final email = (user['email'] as String?)?.trim();
     final photoUrl = user['photoUrl'] as String?;
-    final isActive = user['isActive'] ?? true;
+    final restriction = AccountRestriction.fromProfile(user);
     final isVerified = user['isVerified'] == true;
+    final isAdminRow = roleLabel == 'מנהל';
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -340,8 +462,12 @@ class _UserRow extends StatelessWidget {
                   children: [
                     _Chip(label: roleLabel, color: AdminColors.accent),
                     _Chip(
-                      label: isActive ? 'פעיל' : 'חסום',
-                      color: isActive ? AppColors.success : AppColors.error,
+                      label: restriction == null
+                          ? 'פעיל'
+                          : restriction.banned
+                              ? 'מושבת'
+                              : 'מושעה עד ${restriction.untilHe}',
+                      color: restriction == null ? AppColors.success : AppColors.error,
                     ),
                   ],
                 ),
@@ -352,11 +478,14 @@ class _UserRow extends StatelessWidget {
             icon: const Icon(Icons.more_vert, color: AdminColors.inkMuted),
             onSelected: onAction,
             itemBuilder: (context) => [
-              PopupMenuItem(
-                value: 'toggle_status',
-                child: Text(isActive ? 'חסימת משתמש' : 'שחרור חסימה'),
-              ),
-              const PopupMenuDivider(),
+              // Admins can't be restricted (demote first); the server refuses too.
+              if (!isAdminRow && restriction == null)
+                const PopupMenuItem(value: 'restrict', child: Text('השעיה / השבתה')),
+              if (!isAdminRow && restriction != null)
+                const PopupMenuItem(value: 'lift', child: Text('הסרת הגבלה')),
+              if (isVerified && !isAdminRow)
+                const PopupMenuItem(value: 'revoke_verification', child: Text('ביטול אימות נותן/ת שירות')),
+              if (!isAdminRow) const PopupMenuDivider(),
               if (roleLabel == 'מנהל')
                 const PopupMenuItem(
                     value: 'revoke_admin', child: Text('הסר הרשאת מנהל'))

@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:petpal/core/utils/callable_errors.dart';
 import 'package:petpal/core/widgets/location_picker_field.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/widgets/app_card.dart';
@@ -229,7 +230,9 @@ class _CreateSittingRequestScreenState
       if (!mounted) return;
       setState(() => _isPublishing = false);
       _showSnack(
-        widget._isEditing ? 'שגיאה בעדכון הבקשה' : 'שגיאה בפרסום הבקשה',
+        e is FirebaseException && e.code == 'permission-denied'
+            ? trustDeniedMessage
+            : widget._isEditing ? 'שגיאה בעדכון הבקשה' : 'שגיאה בפרסום הבקשה',
         isError: true,
       );
     }

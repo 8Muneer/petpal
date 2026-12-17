@@ -1,5 +1,6 @@
 ﻿import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:petpal/core/trust/trust_repository.dart';
 import 'package:petpal/core/providers/firebase_providers.dart';
 import 'package:petpal/features/walks/data/datasources/walk_image_service.dart';
 import 'package:petpal/features/walks/data/datasources/walk_remote_datasource.dart';
@@ -54,8 +55,10 @@ final openWalkRequestsProvider = StreamProvider<List<WalkRequest>>((ref) {
 
 final walkServicesProvider = StreamProvider<List<WalkService>>((ref) {
   final datasource = ref.watch(walkDatasourceProvider);
+  // STORE-4: listings of providers the user blocked are hidden.
+  final blocked = ref.watch(blockedUidsProvider).asData?.value ?? const <String>{};
   return datasource.watchWalkServices().map((services) {
-    final sorted = [...services];
+    final sorted = services.where((s) => !blocked.contains(s.providerUid)).toList();
     sorted.sort((a, b) {
       final aTime = a.createdAt ?? DateTime(0);
       final bTime = b.createdAt ?? DateTime(0);

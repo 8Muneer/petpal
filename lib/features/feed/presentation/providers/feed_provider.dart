@@ -1,5 +1,6 @@
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:petpal/core/trust/trust_repository.dart';
 import 'package:petpal/core/providers/firebase_providers.dart';
 import 'package:petpal/features/feed/data/datasources/feed_image_service.dart';
 import 'package:petpal/features/feed/data/datasources/feed_remote_datasource.dart';
@@ -25,7 +26,10 @@ final feedRepositoryProvider = Provider<FeedRepository>((ref) {
 
 final feedPostsProvider = StreamProvider<List<FeedPost>>((ref) {
   final datasource = ref.watch(feedDatasourceProvider);
-  return datasource.watchPosts();
+  // STORE-4: posts by people the user blocked are hidden.
+  final blocked = ref.watch(blockedUidsProvider).asData?.value ?? const <String>{};
+  return datasource.watchPosts().map(
+      (posts) => posts.where((p) => !blocked.contains(p.authorUid)).toList());
 });
 
 final paginatedFeedProvider =
@@ -46,7 +50,10 @@ class PaginatedFeedNotifier extends StateNotifier<AsyncValue<FeedState>> {
     try {
       final query = _datasource.getPostsQuery().limit(pageSize);
       final snap = await query.get();
-      final posts = snap.docs.map((doc) => FeedPostModel.fromFirestore(doc)).toList();
+      final posts = snap.docs
+          .where(FeedRemoteDatasource.isVisible)
+          .map((doc) => FeedPostModel.fromFirestore(doc))
+          .toList();
       state = AsyncValue.data(FeedState(
         posts: posts,
         hasMore: snap.docs.length == pageSize,
@@ -83,7 +90,10 @@ class PaginatedFeedNotifier extends StateNotifier<AsyncValue<FeedState>> {
           .startAfterDocument(currentVal.lastDoc!)
           .limit(pageSize);
       final snap = await query.get();
-      final newPosts = snap.docs.map((doc) => FeedPostModel.fromFirestore(doc)).toList();
+      final newPosts = snap.docs
+          .where(FeedRemoteDatasource.isVisible)
+          .map((doc) => FeedPostModel.fromFirestore(doc))
+          .toList();
       
       state = AsyncValue.data(FeedState(
         posts: [...currentVal.posts, ...newPosts],
@@ -103,5 +113,7 @@ final feedImageServiceProvider = Provider<FeedImageService>((ref) {
 final feedCommentsProvider =
     StreamProvider.family<List<FeedComment>, String>((ref, postId) {
   final datasource = ref.watch(feedDatasourceProvider);
-  return datasource.watchComments(postId);
+  final blocked = ref.watch(blockedUidsProvider).asData?.value ?? const <String>{};
+  return datasource.watchComments(postId).map(
+      (comments) => comments.where((c) => !blocked.contains(c.authorUid)).toList());
 });

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import 'package:petpal/core/trust/trust_repository.dart';
 import 'package:petpal/core/theme/app_theme.dart';
 import 'package:petpal/core/widgets/app_header_bar.dart';
 import 'package:petpal/core/widgets/app_card.dart';
@@ -146,7 +147,9 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
                   child: Center(child: Text('שגיאה בטעינת הפיד: $e')),
                 ),
                 data: (state) {
-                  final posts = state.posts;
+                  // STORE-4: hide posts by people the user blocked.
+                  final blocked = ref.watch(blockedUidsProvider).asData?.value ?? const <String>{};
+                  final posts = state.posts.where((p) => !blocked.contains(p.authorUid)).toList();
                   final filteredPosts = selectedFilter == 'all'
                       ? posts
                       : posts

@@ -102,6 +102,17 @@ class AdminDashboardTab extends ConsumerWidget {
             );
           },
         ),
+        const SizedBox(height: 12),
+        // STORE-4: user support requests (incl. suspension appeals).
+        Card(
+          margin: EdgeInsets.zero,
+          child: ListTile(
+            leading: const Icon(Icons.support_agent_rounded, color: AdminColors.accent),
+            title: const Text('פניות תמיכה וערעורים'),
+            trailing: const Icon(Icons.chevron_left_rounded),
+            onTap: () => context.push('/admin/support'),
+          ),
+        ),
         const SizedBox(height: 28),
         Row(
           children: [

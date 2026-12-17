@@ -1,5 +1,6 @@
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:petpal/core/trust/trust_repository.dart';
 import 'package:petpal/core/providers/firebase_providers.dart';
 import 'package:petpal/features/sitting/data/datasources/sitting_image_service.dart';
 import 'package:petpal/features/sitting/data/datasources/sitting_remote_datasource.dart';
@@ -68,8 +69,10 @@ final openSittingRequestsProvider = StreamProvider<List<SittingRequest>>((ref) {
 
 final sittingServicesProvider = StreamProvider<List<SittingService>>((ref) {
   final datasource = ref.watch(sittingDatasourceProvider);
+  // STORE-4: listings of providers the user blocked are hidden.
+  final blocked = ref.watch(blockedUidsProvider).asData?.value ?? const <String>{};
   return datasource.watchSittingServices().map((services) {
-    final sorted = [...services];
+    final sorted = services.where((s) => !blocked.contains(s.providerUid)).toList();
     sorted.sort((a, b) {
       final aTime = a.createdAt ?? DateTime(0);
       final bTime = b.createdAt ?? DateTime(0);

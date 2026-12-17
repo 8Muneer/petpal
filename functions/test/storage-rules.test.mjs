@@ -84,9 +84,11 @@ await check('image over 10MB is denied', async () => {
 
 // ── selfie_photos (liveness verification layer) ─────────────────────────────
 
-await check('provider uploads their own live selfie', async () => {
+// Phase D: verification photos are stored by the submitProviderVerification
+// function (Admin SDK, no download token) — no client writes them at all.
+await check('provider cannot upload their selfie from the client (Phase D: callable only)', async () => {
   const storage = testEnv.authenticatedContext('provider1', {}).storage();
-  await assertSucceeds(uploadBytes(ref(storage, 'selfie_photos/provider1'), data, asImage));
+  await assertFails(uploadBytes(ref(storage, 'selfie_photos/provider1'), data, asImage));
 });
 
 await check('user cannot write someone else\'s selfie', async () => {
@@ -119,9 +121,9 @@ await check('other users cannot read a provider\'s selfie', async () => {
   await assertFails(getBytes(ref(storage, 'selfie_photos/provider1')));
 });
 
-await check('ID photo upload still works (regression sanity)', async () => {
+await check('provider cannot upload their ID photo from the client (Phase D: callable only)', async () => {
   const storage = testEnv.authenticatedContext('provider1', {}).storage();
-  await assertSucceeds(uploadBytes(ref(storage, 'id_photos/provider1'), data, asImage));
+  await assertFails(uploadBytes(ref(storage, 'id_photos/provider1'), data, asImage));
 });
 
 await check('other users cannot read a provider\'s ID photo', async () => {

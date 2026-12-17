@@ -43,6 +43,15 @@ const LIMITS = {
   getVerificationImage:      { perDay: 400, perMinute: 40, units: 0 },
   seedMockAdmins:            { perDay: 20,  perMinute: 5,  units: 0 },
   deleteAccount:             { perDay: 5,   perMinute: 2,  units: 0 },
+  // Phase D (trust & safety)
+  setUserRestriction:        { perDay: 200, perMinute: 30, units: 0 },
+  reviewVerification:        { perDay: 300, perMinute: 30, units: 0 },
+  restoreModeratedContent:   { perDay: 300, perMinute: 30, units: 0 },
+  submitProviderVerification:{ perDay: 5,   perMinute: 2,  units: 0 },
+  // Charged by the onReportCreate / onSupportRequestCreate triggers: a user
+  // over the limit gets the extra reports/requests closed automatically.
+  submitReport:              { perDay: 20,  perMinute: 5,  units: 0 },
+  supportRequest:            { perDay: 5,   perMinute: 2,  units: 0 },
 };
 
 /**

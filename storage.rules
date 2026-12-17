@@ -12,35 +12,45 @@ service firebase.storage {
          request.resource.contentType.matches('image/.*'));
     }
 
+    // Phase D (SAFE-1): a suspended or banned account can't upload. Storage
+    // rules can't read Firestore here, so this reads the `restrictedUntil`
+    // custom claim (seconds since epoch; a ban is year 3000) that
+    // setUserRestriction sets — it also revokes the user's refresh tokens, so
+    // the claim reaches every session within the ID token's lifetime. An
+    // expired suspension stops restricting on its own. Deletes (request.resource
+    // == null) stay allowed: a restricted user may remove their own files.
+    function notRestricted() {
+      return request.resource == null ||
+        request.auth.token.get('restrictedUntil', 0) < request.time.toMillis() / 1000;
+    }
+
     // Profile images — only the owner can write; any signed-in user can read
     match /profile_images/{userId} {
       allow read:  if request.auth != null;
-      allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage() && notRestricted();
     }
 
-    // ID verification photos — sensitive documents. The owner uploads them;
-    // NO client may read them, not even the owner or an admin: a signed-in
-    // Firebase read mints a bearer download token, and anyone holding that
-    // URL could open the file. Admins view them through the
-    // getVerificationImage Cloud Function (Admin SDK, audited), and the
-    // onVerificationUpload trigger removes the token created at upload.
+    // ID verification photos — sensitive documents. NO client may read or
+    // write them. Phase D: the photos are submitted through the
+    // submitProviderVerification Cloud Function, which stores them with the
+    // Admin SDK — no client upload, so no download token is ever minted (this
+    // closes the Phase C upload-token exposure window). Admins view them
+    // through getVerificationImage (Admin SDK, audited); onVerificationUpload
+    // still strips any token as defense in depth.
     match /id_photos/{userId} {
-      allow read:  if false;
-      allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
+      allow read, write: if false;
     }
 
     // Live face photos — the second verification layer, captured live via the
-    // camera at signup. Same as id_photos: uploaded by the owner, viewed by
-    // admins only through getVerificationImage.
+    // camera at signup. Same as id_photos.
     match /selfie_photos/{userId} {
-      allow read:  if false;
-      allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
+      allow read, write: if false;
     }
 
     // Pet images — scoped to the owning user
     match /pets/{userId}/{allPaths=**} {
       allow read:  if request.auth != null;
-      allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage() && notRestricted();
     }
 
     // Legacy service-image paths. The app no longer uploads here, and the old
@@ -60,14 +70,14 @@ service firebase.storage {
     // overwrite another user's photo (M4 fix).
     match /lost_found/{userId}/{allPaths=**} {
       allow read:  if true;
-      allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage() && notRestricted();
     }
 
     // Feed / community post images, stored per uploader so only the owner can
     // write or delete them (same pattern as lost_found/ and pets/).
     match /post_images/{userId}/{fileName} {
       allow read:  if request.auth != null;
-      allow write: if request.auth != null && request.auth.uid == userId && isValidImage();
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage() && notRestricted();
     }
 
     // Legacy flat-path post images (post_images/{postId}_...), uploaded before
@@ -87,7 +97,7 @@ service firebase.storage {
     // client's own routing as the enforcement layer for a write rule.
     match /poi_images/{allPaths=**} {
       allow read:  if request.auth != null;
-      allow write: if request.auth != null && request.auth.token.role == 'admin' && isValidImage();
+      allow write: if request.auth != null && request.auth.token.role == 'admin' && isValidImage() && notRestricted();
     }
   }
 }

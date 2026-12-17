@@ -1,0 +1,127 @@
+// ─────────────────────────────────────────────────────────────────────────────
+//  DEPLOYED (Phase D rollout, 2026-12-16). Cross-service variant of storage.rules
+//  that closes the up-to-1-hour Storage upload window after a suspension.
+//  firebase.json "storage.rules" points here. Requires the Firebase Storage
+//  service agent to hold roles/firebaserules.firestoreServiceAgent; to roll
+//  back, point firebase.json at storage.rules (claim only) and deploy it
+//  BEFORE removing that role. Tested by functions/test/phase-d-review-rules.test.mjs.
+// ─────────────────────────────────────────────────────────────────────────────
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Uploads must be images and reasonably sized. `request.resource` is null
+    // on delete, so deletes pass through this check unchanged — the cap only
+    // constrains create/update. 10MB comfortably covers the app's pickers,
+    // which already compress to imageQuality 75-85.
+    function isValidImage() {
+      return request.resource == null ||
+        (request.resource.size < 10 * 1024 * 1024 &&
+         request.resource.contentType.matches('image/.*'));
+    }
+
+    // Phase D (SAFE-1): a suspended or banned account can't upload.
+    //
+    // CROSS-SERVICE VARIANT (storage.crossservice.rules). Same as
+    // storage.rules, plus: the uploader's Firestore profile is read here, so a
+    // restriction applies to Storage the moment setUserRestriction commits —
+    // not only once the `restrictedUntil` claim reaches the session's ID
+    // token (up to 1 hour later). Deploying this file requires the Firebase
+    // Storage service agent to hold roles/firebaserules.firestoreServiceAgent
+    // (see the Phase D review doc). Until then, storage.rules (claim only) is
+    // the deployed file. Each guarded upload costs 1 Firestore document read.
+    function claimNotRestricted() {
+      return request.auth.token.get('restrictedUntil', 0) < request.time.toMillis() / 1000;
+    }
+    function profileNotRestricted() {
+      let path = /databases/(default)/documents/users/$(request.auth.uid);
+      // No profile (e.g. mid-signup) → nothing to restrict here; Firestore
+      // rules still require a profile for everything that uses an upload.
+      return !firestore.exists(path) ||
+        firestore.get(path).data.get('isActive', true) != false ||
+        (firestore.get(path).data.get('suspendedUntil', null) != null &&
+         firestore.get(path).data.suspendedUntil <= request.time);
+    }
+    // Deletes (request.resource == null) stay allowed: a restricted user may
+    // remove their own files.
+    function notRestricted() {
+      return request.resource == null || (claimNotRestricted() && profileNotRestricted());
+    }
+
+    // Profile images — only the owner can write; any signed-in user can read
+    match /profile_images/{userId} {
+      allow read:  if request.auth != null;
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage() && notRestricted();
+    }
+
+    // ID verification photos — sensitive documents. NO client may read or
+    // write them. Phase D: the photos are submitted through the
+    // submitProviderVerification Cloud Function, which stores them with the
+    // Admin SDK — no client upload, so no download token is ever minted (this
+    // closes the Phase C upload-token exposure window). Admins view them
+    // through getVerificationImage (Admin SDK, audited); onVerificationUpload
+    // still strips any token as defense in depth.
+    match /id_photos/{userId} {
+      allow read, write: if false;
+    }
+
+    // Live face photos — the second verification layer, captured live via the
+    // camera at signup. Same as id_photos.
+    match /selfie_photos/{userId} {
+      allow read, write: if false;
+    }
+
+    // Pet images — scoped to the owning user
+    match /pets/{userId}/{allPaths=**} {
+      allow read:  if request.auth != null;
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage() && notRestricted();
+    }
+
+    // Legacy service-image paths. The app no longer uploads here, and the old
+    // rule let any signed-in user overwrite any file under them, so they're
+    // read-only now — any files already stored stay viewable.
+    match /walk_services/{allPaths=**} {
+      allow read:  if request.auth != null;
+      allow write: if false;
+    }
+
+    match /sitting_services/{allPaths=**} {
+      allow read:  if request.auth != null;
+      allow write: if false;
+    }
+
+    // Lost & Found images — publicly readable; scoped per user so no one can
+    // overwrite another user's photo (M4 fix).
+    match /lost_found/{userId}/{allPaths=**} {
+      allow read:  if true;
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage() && notRestricted();
+    }
+
+    // Feed / community post images, stored per uploader so only the owner can
+    // write or delete them (same pattern as lost_found/ and pets/).
+    match /post_images/{userId}/{fileName} {
+      allow read:  if request.auth != null;
+      allow write: if request.auth != null && request.auth.uid == userId && isValidImage() && notRestricted();
+    }
+
+    // Legacy flat-path post images (post_images/{postId}_...), uploaded before
+    // images were stored per user. Readable so existing posts keep their
+    // pictures; no client can overwrite or delete them, since the flat path
+    // doesn't record who owns the file.
+    match /post_images/{fileName} {
+      allow read:  if request.auth != null;
+      allow write: if false;
+    }
+
+    // POI images — uploaded by the admin POI editor.
+    // Storage rules can't run a Firestore get() the way isAdmin() does in
+    // firestore.rules, so this checks a custom auth-token claim instead.
+    // The claim is set by the setUserRole Cloud Function whenever a user's
+    // role is set to/from 'admin' (functions/index.js) — never trust the
+    // client's own routing as the enforcement layer for a write rule.
+    match /poi_images/{allPaths=**} {
+      allow read:  if request.auth != null;
+      allow write: if request.auth != null && request.auth.token.role == 'admin' && isValidImage() && notRestricted();
+    }
+  }
+}

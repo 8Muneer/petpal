@@ -1,14 +1,16 @@
-import 'package:firebase_storage/firebase_storage.dart';
+import 'dart:convert';
+
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:image_picker/image_picker.dart';
 
 class IdPhotoService {
-  final FirebaseStorage _storage;
+  final FirebaseFunctions _functions;
   final ImagePicker _picker;
 
   IdPhotoService({
-    required FirebaseStorage storage,
+    FirebaseFunctions? functions,
     ImagePicker? picker,
-  })  : _storage = storage,
+  })  : _functions = functions ?? FirebaseFunctions.instance,
         _picker = picker ?? ImagePicker();
 
   /// Pick the ID photo from gallery or camera, returns the [XFile] or null if cancelled.
@@ -35,28 +37,24 @@ class IdPhotoService {
     );
   }
 
-  /// Upload the picked ID photo and return its Storage path. No download URL
-  /// is created or stored (PRIV-2): admins open the image through an
-  /// authenticated Storage read, which storage.rules limit to the owner and
-  /// admins — a permanent tokenized URL would bypass those rules.
-  Future<String> uploadIdPhoto(String uid, XFile file) async {
-    return _uploadTo('id_photos/$uid', file);
-  }
-
-  /// Upload the live face photo and return its Storage path (see above).
-  /// Stored under a separate path from the ID so Storage rules and the admin
-  /// review can treat the two documents distinctly.
-  Future<String> uploadSelfiePhoto(String uid, XFile file) async {
-    return _uploadTo('selfie_photos/$uid', file);
-  }
-
-  Future<String> _uploadTo(String path, XFile file) async {
-    final ref = _storage.ref().child(path);
-    final bytes = await file.readAsBytes();
-    await ref.putData(
-      bytes,
-      SettableMetadata(contentType: 'image/jpeg'),
-    );
-    return ref.fullPath;
+  /// Submits the ID photo and the live selfie for review (SAFE-2).
+  ///
+  /// Phase D: the images go to the submitProviderVerification Cloud
+  /// Function, which stores them with the Admin SDK and files the pending
+  /// request in one step. No client ever uploads them, so no Firebase
+  /// download token (a bearer URL) is ever created for an ID document, and
+  /// storage.rules deny client writes to those folders. Returns the request
+  /// id. Throws [FirebaseFunctionsException] (see callableErrorMessage).
+  Future<String> submitVerification(XFile idPhoto, XFile selfie) async {
+    final idBytes = await idPhoto.readAsBytes();
+    final selfieBytes = await selfie.readAsBytes();
+    final result = await _functions
+        .httpsCallable('submitProviderVerification',
+            options: HttpsCallableOptions(timeout: const Duration(seconds: 90)))
+        .call<Map<String, dynamic>>({
+      'idImage': base64Encode(idBytes),
+      'selfieImage': base64Encode(selfieBytes),
+    });
+    return (result.data['requestId'] ?? '').toString();
   }
 }

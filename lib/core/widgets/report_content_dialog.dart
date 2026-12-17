@@ -5,6 +5,7 @@ import 'package:petpal/features/admin/domain/entities/report_model.dart';
 import 'package:petpal/features/admin/data/repositories/moderation_repository.dart';
 import 'package:petpal/core/widgets/app_button.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:go_router/go_router.dart';
 
 /// Opens [ReportContentDialog] as a bottom sheet — the single call site every
 /// "report" button in the app should use, so the sheet styling and RTL
@@ -93,6 +94,13 @@ class _ReportContentDialogState extends ConsumerState<ReportContentDialog> {
       return;
     }
 
+    if (widget.type == ReportType.user && widget.targetId == reporterId) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('לא ניתן לדווח על עצמך')),
+      );
+      return;
+    }
+
     setState(() => _isSubmitting = true);
 
     final report = ContentReport(
@@ -114,11 +122,15 @@ class _ReportContentDialogState extends ConsumerState<ReportContentDialog> {
           const SnackBar(content: Text('תודה, נבדוק את התוכן בהקדם.')),
         );
       }
-    } catch (e) {
+    } on FirebaseException catch (e) {
       if (mounted) {
         setState(() => _isSubmitting = false);
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('שגיאה בשליחת הדיווח: $e')),
+          SnackBar(
+            content: Text(e.code == 'permission-denied'
+                ? 'לא ניתן לשלוח את הדיווח כרגע. ייתכן שהחשבון מוגבל — אפשר לפנות לתמיכה.'
+                : 'שליחת הדיווח נכשלה. בדוק/י את החיבור ונסה/י שוב.'),
+          ),
         );
       }
     }
@@ -182,9 +194,28 @@ class _ReportContentDialogState extends ConsumerState<ReportContentDialog> {
                 ),
               ),
               maxLines: 3,
+              maxLength: 1000,
             ),
           ],
-          const SizedBox(height: 32),
+          const SizedBox(height: 12),
+          // STORE-4: reporter identities are visible to the moderation team only.
+          const Text(
+            'הדיווח נשלח לצוות הבטיחות בלבד — המשתמש/ת המדווח/ת לא יידע/תדע מי דיווח.',
+            style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+          ),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              onPressed: () {
+                final router = GoRouter.of(context);
+                Navigator.pop(context);
+                router.push('/support?category=safety');
+              },
+              icon: const Icon(Icons.support_agent_rounded, size: 18),
+              label: const Text('מרגיש/ה בסכנה או צריך/ה עזרה? פנייה לתמיכה'),
+            ),
+          ),
+          const SizedBox(height: 16),
           AppButton(
             label: 'שלח דיווח',
             expand: true,

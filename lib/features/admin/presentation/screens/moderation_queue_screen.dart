@@ -193,12 +193,52 @@ class _ModerationQueueScreenState extends ConsumerState<ModerationQueueScreen> {
                 onAnalyze: () => _analyzeCluster(cluster),
                 onResolve: (status, deleteContent) =>
                     _resolveCluster(cluster, status, deleteContent),
+                onRestore: () => _restoreCluster(cluster),
               );
             },
           );
         },
       ),
     );
+  }
+
+  /// The filter hid this content by mistake: put the original text back.
+  /// The server closes the automatic report; user reports on the same
+  /// content stay open for review.
+  Future<void> _restoreCluster(_Cluster cluster) async {
+    final r = cluster.reports.first;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('לשחזר את התוכן?'),
+        content: const Text(
+            'התוכן הוסתר על ידי הסינון האוטומטי. שחזור יחזיר את הטקסט המקורי ויסגור את הדיווח האוטומטי.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('ביטול')),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('שחזר')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      final restored = await ref
+          .read(moderationRepositoryProvider)
+          .restoreModeratedContent(r.type, r.targetId);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(restored ? 'התוכן שוחזר' : 'התוכן כבר לא קיים')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('השחזור נכשל. נסו שוב.')),
+        );
+      }
+    }
   }
 
   Future<void> _resolveCluster(
@@ -283,6 +323,7 @@ class _ClusterCard extends StatelessWidget {
   final bool isAnalyzing;
   final VoidCallback onAnalyze;
   final void Function(ReportStatus status, bool deleteContent) onResolve;
+  final VoidCallback onRestore;
 
   const _ClusterCard({
     required this.cluster,
@@ -291,6 +332,7 @@ class _ClusterCard extends StatelessWidget {
     required this.isAnalyzing,
     required this.onAnalyze,
     required this.onResolve,
+    required this.onRestore,
   });
 
   @override
@@ -418,6 +460,23 @@ class _ClusterCard extends StatelessWidget {
             ],
             _infoRow('מזהה יעד', primary.targetId),
             _infoRow('תאריך', _date(cluster.newest)),
+            if (cluster.reports.any((r) => r.isAutoFilter) &&
+                primary.type != ReportType.user) ...[
+              const SizedBox(height: 8),
+              const Text(
+                'הוסתר אוטומטית על ידי סינון מילים (לא ניתוח הקשר). אם זו טעות — ניתן לשחזר.',
+                style: AdminText.rowSub,
+              ),
+              const SizedBox(height: 6),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  onPressed: onRestore,
+                  icon: const Icon(Icons.restore, size: 16),
+                  label: const Text('שחזר תוכן (סינון שגוי)'),
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             Row(
               children: [

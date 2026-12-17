@@ -9,6 +9,10 @@ import 'package:petpal/features/auth/presentation/screens/onboarding_screen.dart
 import 'package:petpal/features/home/presentation/screens/user_home_screen.dart';
 import 'package:petpal/features/home/presentation/screens/service_provider_home_screen.dart';
 import 'package:petpal/features/admin/presentation/screens/admin_hub_screen.dart';
+import 'package:petpal/core/trust/account_restriction.dart';
+import 'package:petpal/core/trust/email_verification.dart';
+import 'package:petpal/features/trust/presentation/email_verification_banner.dart';
+import 'package:petpal/features/trust/presentation/restricted_account_screen.dart';
 
 class AuthGate extends ConsumerStatefulWidget {
   const AuthGate({super.key});
@@ -18,54 +22,34 @@ class AuthGate extends ConsumerStatefulWidget {
 }
 
 class _AuthGateState extends ConsumerState<AuthGate> {
-  // Cached per UID so rebuilds don't re-fire Firestore reads.
+  // One live profile stream per signed-in UID (not re-created on rebuilds).
+  // Phase D: the profile is watched, not read once, so a suspension or ban
+  // takes the user to the restricted screen immediately, and lifting it
+  // brings the app back — without signing out.
   String? _cachedUid;
-  Future<String?>? _roleFuture;
+  Stream<DocumentSnapshot<Map<String, dynamic>>>? _profileStream;
   // Tracks UIDs that have already had their FCM token registered this session.
   final Set<String> _tokenRegisteredUids = {};
+  // UIDs whose admin token was refreshed this session (see below).
+  final Set<String> _adminTokenRefreshed = {};
+  // The email-verification banner was closed for this UID this session.
+  final Set<String> _bannerDismissed = {};
 
-  // Deliberately doesn't catch here — a Firestore/network failure should
-  // propagate to the FutureBuilder below and hit the `hasError` branch, not
-  // be swallowed into `null` and silently fall through to the pet-owner
-  // default. A user document that legitimately has no role is a different,
-  // non-error case (returns null below) from a read that actually failed.
-  Future<String?> _fetchUserRole(String uid) async {
-    final doc = await FirebaseFirestore.instance
-        .collection(AppConstants.usersCollection)
-        .doc(uid)
-        .get();
-    final data = doc.data();
-    if (data == null) return null;
-
-    final role = (data['role'] ?? data['userType'])?.toString().trim();
-    if (role == null || role.isEmpty) return null;
-
-    // setUserRole (functions/index.js) sets the 'admin' role both on the
-    // Firestore user doc and as a custom claim on the Auth token, but an
-    // already-signed-in client keeps whatever token it cached at login —
-    // custom claims only land in a new token, not the old one. Storage rules
-    // for poi_images check request.auth.token.role directly (they can't do a
-    // Firestore get() the way firestore.rules' isAdmin() does), so an admin
-    // promoted mid-session got Firestore writes working (live doc read) while
-    // every Storage image upload failed with 403 permission-denied. Forcing
-    // a refresh here — once per uid, since _roleFor caches this future —
-    // ensures the token carries the current claim before the admin ever
-    // reaches a Storage-writing screen.
-    if (role.toLowerCase() == 'admin') {
-      FirebaseAuth.instance.currentUser
-          ?.getIdToken(true)
-          .catchError((_) => null);
+  Stream<DocumentSnapshot<Map<String, dynamic>>> _profileFor(String uid) {
+    if (_cachedUid != uid || _profileStream == null) {
+      _cachedUid = uid;
+      _profileStream = FirebaseFirestore.instance
+          .collection(AppConstants.usersCollection)
+          .doc(uid)
+          .snapshots();
     }
-
-    return role;
+    return _profileStream!;
   }
 
-  Future<String?> _roleFor(String uid) {
-    if (_cachedUid != uid) {
-      _cachedUid = uid;
-      _roleFuture = _fetchUserRole(uid);
-    }
-    return _roleFuture!;
+  static String? _roleOf(Map<String, dynamic>? data) {
+    if (data == null) return null;
+    final role = (data['role'] ?? data['userType'])?.toString().trim();
+    return (role == null || role.isEmpty) ? null : role;
   }
 
   @override
@@ -81,12 +65,15 @@ class _AuthGateState extends ConsumerState<AuthGate> {
         // since the uid would still be in this set from before the token was
         // deregistered. No push notifications until the next app restart.
         _tokenRegisteredUids.remove(prevUid);
+        _adminTokenRefreshed.remove(prevUid);
         ref.read(notificationServiceProvider).deregisterToken(prevUid);
       }
     });
 
+    // userChanges (not authStateChanges): also fires after user.reload(), so
+    // the email-verification banner goes away as soon as it's verified.
     return StreamBuilder<User?>(
-      stream: FirebaseAuth.instance.authStateChanges(),
+      stream: FirebaseAuth.instance.userChanges(),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Scaffold(
@@ -95,63 +82,97 @@ class _AuthGateState extends ConsumerState<AuthGate> {
         }
 
         final user = snapshot.data;
+        if (user == null) return const OnboardingScreen();
 
-        if (user != null) {
-          return FutureBuilder<String?>(
-            future: _roleFor(user.uid),
-            builder: (context, roleSnap) {
-              if (roleSnap.connectionState == ConnectionState.waiting) {
-                return const Scaffold(
-                  body: Center(child: CircularProgressIndicator()),
-                );
-              }
-
-              // Surface Firestore errors instead of silently defaulting to pet owner.
-              if (roleSnap.hasError) {
-                return Scaffold(
-                  body: Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Text('לא ניתן לטעון את הפרופיל'),
-                        const SizedBox(height: 12),
-                        TextButton(
-                          onPressed: () => setState(() {
-                            _cachedUid = null;
-                            _roleFuture = null;
-                          }),
-                          child: const Text('נסה שוב'),
-                        ),
-                      ],
-                    ),
+        return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+          stream: _profileFor(user.uid),
+          builder: (context, profileSnap) {
+            // Surface Firestore errors instead of silently defaulting to pet owner.
+            if (profileSnap.hasError) {
+              return Scaffold(
+                body: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('לא ניתן לטעון את הפרופיל'),
+                      const SizedBox(height: 12),
+                      TextButton(
+                        onPressed: () => setState(() {
+                          _cachedUid = null;
+                          _profileStream = null;
+                        }),
+                        child: const Text('נסה שוב'),
+                      ),
+                    ],
                   ),
-                );
-              }
+                ),
+              );
+            }
+            if (!profileSnap.hasData) {
+              return const Scaffold(
+                body: Center(child: CircularProgressIndicator()),
+              );
+            }
 
-              final role = (roleSnap.data ?? '').toLowerCase();
+            final data = profileSnap.data!.data();
+            final role = (_roleOf(data) ?? '').toLowerCase();
 
-              // Register FCM token once per UID (non-blocking).
-              if (!_tokenRegisteredUids.contains(user.uid)) {
-                _tokenRegisteredUids.add(user.uid);
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  ref.read(notificationServiceProvider).registerToken(user.uid);
-                });
-              }
+            // setUserRole (functions/index.js) sets the 'admin' role both on
+            // the Firestore user doc and as a custom claim on the Auth token,
+            // but an already-signed-in client keeps whatever token it cached
+            // at login. Storage rules for poi_images check the claim, so the
+            // token is refreshed once per uid before the admin reaches a
+            // Storage-writing screen.
+            if (role == 'admin' && _adminTokenRefreshed.add(user.uid)) {
+              user.getIdToken(true).catchError((_) => null);
+            }
 
-              if (role == 'admin') return const AdminHubScreen();
+            // Register FCM token once per UID (non-blocking).
+            if (!_tokenRegisteredUids.contains(user.uid)) {
+              _tokenRegisteredUids.add(user.uid);
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                ref.read(notificationServiceProvider).registerToken(user.uid);
+              });
+            }
 
-              if (role == 'serviceprovider' ||
-                  role == 'service_provider' ||
-                  role == 'provider') {
-                return const ServiceProviderHomeScreen();
-              }
+            // SAFE-1: suspended or banned (admins can't be restricted).
+            final restriction = role == 'admin' ? null : AccountRestriction.fromProfile(data);
+            if (restriction != null) {
+              return RestrictedAccountScreen(restriction: restriction);
+            }
 
-              return const UserHomeScreen();
-            },
-          );
-        }
+            final Widget home;
+            if (role == 'admin') {
+              home = const AdminHubScreen();
+            } else if (role == 'serviceprovider' ||
+                role == 'service_provider' ||
+                role == 'provider') {
+              home = const ServiceProviderHomeScreen();
+            } else {
+              home = const UserHomeScreen();
+            }
 
-        return const OnboardingScreen();
+            // AUTH-1: a banner while the email isn't verified. The tree shape
+            // is the same with or without it, so the home screen keeps its
+            // state when the banner appears or goes away.
+            final showBanner = needsEmailVerification(user, data) && !_bannerDismissed.contains(user.uid);
+            return Column(
+              children: [
+                EmailVerificationBanner(
+                  visible: showBanner,
+                  onDismissed: () => setState(() => _bannerDismissed.add(user.uid)),
+                ),
+                Expanded(
+                  child: MediaQuery.removePadding(
+                    context: context,
+                    removeTop: showBanner,
+                    child: home,
+                  ),
+                ),
+              ],
+            );
+          },
+        );
       },
     );
   }

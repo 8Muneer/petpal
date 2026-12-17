@@ -254,6 +254,12 @@ async function deleteAccountData(uid) {
   steps.auditAsActor = await updateQuery(d.collection('admin_audit').where('actorUid', '==', uid), { actorName: null });
   steps.auditAsTarget = await updateQuery(d.collection('admin_audit').where('targetUid', '==', uid), { targetName: null });
 
+  // ── Trust & safety (Phase D): other users' block entries about this user,
+  //    and the user's own support requests. Their own block list goes with
+  //    the profile below (users/{uid}/blocked).
+  steps.blockedByOthers = await deleteQuery(d.collectionGroup('blocked').where('blockedUid', '==', uid));
+  steps.supportRequests = await deleteQuery(d.collection('support_requests').where('uid', '==', uid));
+
   // ── Profile files, then the profile itself (with pets + private account) ──
   await deleteFile(`profile_images/${uid}`);
   await deleteFolder(`pets/${uid}`);
@@ -457,6 +463,39 @@ async function cleanUpAfterAuthDeletion(uid, now = Date.now()) {
   }
 }
 
+/** Number of real admins (see isRealAdmin). */
+async function countRealAdmins() {
+  const admins = await db().collection('users').where('role', '==', 'admin').get();
+  return admins.docs.filter((doc) => isRealAdmin(doc)).length;
+}
+
+/**
+ * Phase D: a real admin's sign-in was deleted outside the app (the app's own
+ * deletion refuses the last admin). Audits it and, when no real admin is
+ * left, raises system/alerts/no_admin so the owner can restore access
+ * (functions/scripts/restore-admin.js). Never throws.
+ */
+async function reportAdminAuthDeletion(uid, now = Date.now()) {
+  try {
+    const admins = await db().collection('users').where('role', '==', 'admin').get();
+    const remaining = admins.docs.filter((doc) => doc.id !== uid && isRealAdmin(doc)).length;
+    await db().collection('admin_audit').add({
+      action: 'admin_signin_deleted', targetUid: uid, remainingRealAdmins: remaining,
+      createdAt: admin.firestore.Timestamp.fromMillis(now),
+    });
+    if (remaining === 0) {
+      await db().collection('system').doc('alerts').set({
+        noAdmin: { since: admin.firestore.Timestamp.fromMillis(now), lastAdminUid: uid },
+      }, { merge: true });
+      console.error(JSON.stringify({ event: 'no_real_admin', severity: 'CRITICAL' }));
+    }
+    return remaining;
+  } catch (err) {
+    console.error('[accounts] admin deletion report failed:', protections.sanitize(err, 160));
+    return null;
+  }
+}
+
 /**
  * PRIV-2: replaces a verification image with an identical copy that has no
  * Firebase download token, so no bearer URL for it exists. Same bytes and
@@ -525,6 +564,8 @@ module.exports = {
   deleteAccountForUser,
   accountDeletionMaintenance,
   cleanUpAfterAuthDeletion,
+  reportAdminAuthDeletion,
+  countRealAdmins,
   rewriteWithoutDownloadTokens,
   isVerificationImagePath,
   verificationImagePath,
