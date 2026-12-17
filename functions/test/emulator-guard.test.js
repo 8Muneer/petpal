@@ -23,4 +23,10 @@ ok('every emulator npm script uses the demo project', () => {
   const scripts = require('../package.json').scripts;
   for (const [k, v] of Object.entries(scripts)) if (v.includes('emulators:exec')) assert.ok(v.includes('--project demo-petpal'), k);
 });
+ok('every emulator npm script starts through the Java 21 launcher', () => {
+  const scripts = require('../package.json').scripts;
+  for (const [k, v] of Object.entries(scripts)) {
+    if (v.includes('emulators:exec')) assert.ok(v.includes('node functions/scripts/with-java21.cjs firebase emulators:exec'), k);
+  }
+});
 console.log(`${n} passed, 0 failed`);

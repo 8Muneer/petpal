@@ -38,6 +38,20 @@ as firebase-admin's Firestore client. `functions/.npmrc` sets
 tree. `.nvmrc` pins the same version for nvm, fnm and similar tools
 (`nvm use`).
 
+The Firebase emulators need **Java 21 or newer**. Every emulator script starts
+through `functions/scripts/with-java21.cjs`. It sets `JAVA_HOME`/`PATH` for that
+one command, using the first Java 21+ it finds in this order:
+
+1. `PETPAL_JAVA_HOME`
+2. the `java` on `PATH`
+3. `JAVA_HOME`
+4. Android Studio's bundled JBR
+
+Machine settings stay unchanged, so an older default Java can stay first on
+`PATH` for other tools. If no Java 21+ is found it stops with instructions. Set
+`PETPAL_JAVA_VERBOSE=1` to see which runtime it picked. In CI, the job installs
+Java 21, so the launcher uses the `java` already on `PATH`.
+
 ```bash
 flutter analyze
 flutter test
