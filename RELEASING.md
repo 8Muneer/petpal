@@ -101,6 +101,40 @@ All errors go through `ErrorSanitizer` first. Only the error type, a redacted
 message and the stack trace are reported. No user ids, emails, phone numbers,
 URLs, tokens, document ids, quoted or Hebrew text, or widget trees.
 
+## Production deploys (owner-approved only)
+
+CI never deploys. An owner-approved production deploy runs from a developer machine,
+using explicitly named functions in small batches. `scripts/deploy/infra-state.mjs`
+guards every step.
+
+1. **Before any Firebase CLI command**, take the baseline:
+   `node scripts/deploy/infra-state.mjs snapshot --project petpal-platform --out before.json`.
+   CLI dry runs are **not** read-only. With firebase-functions 5 or newer, firebase-tools
+   15 and 16 enable the Firebase Extensions API during `deploy --dry-run`, and Google then
+   adds service-agent IAM bindings (this happened on 2026-12-17).
+2. Take a fresh Firestore export and check it before the first batch.
+3. After each batch, take another snapshot and diff it against the baseline. List every
+   function deployed so far:
+   `node scripts/deploy/infra-state.mjs diff before.json after-N.json --expect-functions a,b,c`.
+   A non-zero exit means stop. Any change not explicitly expected stops the rollout:
+   - an enabled API, an IAM binding, a service account or key
+   - a function's trigger, memory, timeout, instance limits, service account or secret binding
+   - a schedule, time zone or job state
+   - a secret version, bucket, notification, topic, Cloud Run service, Eventarc trigger or
+     extension instance
+   - billing
+
+   Expected function version bumps, scheduler run bookkeeping, and the Storage bucket's
+   notification re-registration (when a Storage-triggered function is deployed) are
+   allowed.
+4. Sections the operator's credentials cannot read are recorded as errors and still
+   compared. Billing, App Check and Cloud Run need roles beyond Firebase admin.
+   CI runs the diff rules offline (`scripts/deploy/infra-state.test.mjs`).
+
+Redeploying a scheduled function restarts its "every N" cycle from the deploy time. The
+next run is one interval after the deploy, so one hourly run is skipped. The
+maintenance jobs re-scan everything on each run, so nothing is lost.
+
 ## CI
 
 `.github/workflows/ci.yml` runs on pull requests, on pushes to `main`, and on

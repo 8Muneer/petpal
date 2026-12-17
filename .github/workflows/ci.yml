@@ -44,6 +44,8 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: node scripts/ci/check-release-config.mjs
+      - name: Deployment infrastructure-diff rules (offline)
+        run: node scripts/deploy/infra-state.test.mjs
 
   flutter:
     name: Flutter format, analyze, test
