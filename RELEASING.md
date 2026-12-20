@@ -38,6 +38,13 @@ as firebase-admin's Firestore client. `functions/.npmrc` sets
 tree. `.nvmrc` pins the same version for nvm, fnm and similar tools
 (`nvm use`).
 
+firebase-admin 14 declares Node 22 support, but its newest Realtime Database
+packages (`@firebase/database-compat` 2.1.8 and later) require Node 24.12.
+`functions/package.json` `overrides` pins the last Node 22 release (2.1.7,
+inside firebase-admin's own range) and `test/dependencies.test.js` fails if any
+installed package stops supporting the running Node version. Remove the
+override when the functions move to Node 24.
+
 The Firebase emulators need **Java 21 or newer**. Every emulator script starts
 through `functions/scripts/with-java21.cjs`. It sets `JAVA_HOME`/`PATH` for that
 one command, using the first Java 21+ it finds in this order:

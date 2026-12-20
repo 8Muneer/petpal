@@ -164,14 +164,19 @@ jobs:
           channel: stable
           cache: true
       - name: npm audit (Cloud Functions production dependencies)
-        # Fails on any high or critical finding. The remaining moderate
-        # findings (uuid < 11.1.1 inside google-gax and the Cloud Storage
-        # client) are fixed only by firebase-admin 14, which needs the
-        # modular-API migration; they are reported here without failing.
+        # Production dependencies have no known advisories since Phase F-2
+        # (firebase-admin 14 removed uuid < 11.1.1), so any moderate or worse
+        # finding in deployed code fails the build.
         working-directory: functions
-        run: |
-          npm audit --omit=dev --audit-level=high
-          npm audit --omit=dev || echo "::warning::moderate npm audit findings remain (see log)"
+        run: npm audit --omit=dev --audit-level=moderate
+      - name: npm audit (test-only dependencies, report)
+        # Test tooling never ships to Cloud Functions. Known: @grpc/grpc-js
+        # 1.9.x inside the firebase client SDK used by the rules tests
+        # (GHSA-m9gg-hp2v-232j, GHSA-f596-whhp-79r4, server-side issues); the
+        # fix needs firebase 13 / @firebase/rules-unit-testing 6, which require
+        # Node >= 24.12 (planned with the Node 24 migration).
+        working-directory: functions
+        run: npm audit || echo "::warning::test-only npm audit findings remain (see log)"
       - name: Flutter dependency report
         run: |
           flutter pub get
