@@ -100,6 +100,20 @@ await check('[B] user cannot reset their usage counters', async () => {
 await check('[B] user cannot spend or reset the global AI budget', async () => {
   await assertFails(setDoc(doc(db('alice'), 'usage_limits/_global__2030-01-01'), { units: 0 }));
 });
+// ── Phase F-3: the event ledger (system_events) is server-only ─────────────
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await setDoc(doc(context.firestore(), 'system_events/abc123'), { kind: 'booking_status', state: 'done' });
+});
+await check('[F-3] no client (not even an admin) can read the event ledger', async () => {
+  await assertFails(getDoc(doc(db('alice'), 'system_events/abc123')));
+  await assertFails(getDoc(doc(db('admin1'), 'system_events/abc123')));
+  await assertFails(getDocs(collection(db('admin1'), 'system_events')));
+});
+await check('[F-3] no client can forge, reset or delete ledger records (replay/suppression)', async () => {
+  await assertFails(setDoc(doc(db('mallory'), 'system_events/forged'), { kind: 'chat_push', state: 'done' }));
+  await assertFails(setDoc(doc(db('admin1'), 'system_events/abc123'), { state: 'running' }));
+  await assertFails(deleteDoc(doc(db('mallory'), 'system_events/abc123')));
+});
 await check('[B] nobody (not even an admin) can switch App Check mode from the app', async () => {
   await assertFails(setDoc(doc(db('admin1'), 'system/security'), { appCheckMode: 'off' }));
   await assertFails(setDoc(doc(db('mallory'), 'system/security'), { appCheckMode: 'off' }));

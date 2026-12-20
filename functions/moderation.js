@@ -162,6 +162,11 @@ const TEXT_FIELDS = {
   message: ['text', 'content'],
 };
 
+/** Fingerprint of a text (to recognise content an admin restored). */
+function textHash(text) {
+  return require('crypto').createHash('sha256').update(String(text || '')).digest('hex').slice(0, 32);
+}
+
 /** The screened text of a document of [type]. */
 function textOf(type, data) {
   return (TEXT_FIELDS[type] || []).map((f) => data && data[f]).filter((x) => typeof x === 'string').join(' ');
@@ -185,11 +190,21 @@ async function screenNewContent({ ref, text, type, targetId, parentId, authorUid
   if (hits.length === 0) return hits;
   const db = fb.db();
   const holdRef = db.collection('moderation_holds').doc(`${type}_${targetId}`);
+  let restoredByAdmin = false;
   try {
     await db.runTransaction(async (tx) => {
+      restoredByAdmin = false;
       const [doc, hold] = await tx.getAll(ref, holdRef);
       if (!doc.exists) return; // deleted meanwhile — nothing left to hide
       const data = doc.data();
+      // F-3: an admin restored exactly this text. A late or repeated delivery
+      // of the event that first flagged it must not hide it again; an edit to
+      // different text is screened as usual.
+      const m = data.moderation;
+      if (m && m.restored === true && m.restoredTextHash && m.restoredTextHash === textHash(textOf(type, data))) {
+        restoredByAdmin = true;
+        return;
+      }
       const original = {};
       const redacted = {};
       for (const f of TEXT_FIELDS[type] || []) {
@@ -214,6 +229,7 @@ async function screenNewContent({ ref, text, type, targetId, parentId, authorUid
   } catch (e) {
     console.error('[moderation] hide failed:', e.code || e.message);
   }
+  if (restoredByAdmin) return [];
   await db.collection('reports').doc(`auto_${type}_${targetId}`).create({
     targetId,
     type,
@@ -250,7 +266,10 @@ async function restoreHeldContent({ actorUid, type, targetId }) {
       tx.update(ref, {
         ...h.original,
         hidden: false,
-        moderation: { restored: true, restoredBy: actorUid, restoredAt: fb.FieldValue.serverTimestamp() },
+        moderation: {
+          restored: true, restoredBy: actorUid, restoredAt: fb.FieldValue.serverTimestamp(),
+          restoredTextHash: textHash(textOf(type, { ...doc.data(), ...h.original })),
+        },
       });
     }
     if (report.exists && report.data().status === 'open') {

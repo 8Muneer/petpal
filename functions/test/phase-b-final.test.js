@@ -224,6 +224,9 @@ async function main() {
   await resetAi();
   calls = [];
   const quotaBefore402 = await usage('cara', 'compareLostFoundPair');
+  // F-3: cara's successful compare of this pair above is cached for 10 minutes;
+  // a changed post makes this a new (charged) request that reaches Gemini.
+  await db().collection('lost_found_posts').doc('c1').update({ description: 'rev 402' });
   behavior.generate = [{ status: 402, errorStatus: 'RESOURCE_EXHAUSTED' }];
   let e402;
   try { await compare({ postId1: 'c1', postId2: 'c2' }, ctx('cara')); } catch (e) { e402 = e; }

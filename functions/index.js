@@ -10,6 +10,8 @@ const crypto = require('crypto');
 const accounts = require('./accounts');
 const trust = require('./trust');
 const moderation = require('./moderation');
+const events = require('./events');
+const idem = require('./idempotency');
 
 /** runWith options for every function that calls Gemini: key from Secret Manager, bounded scale. */
 const AI_RUNTIME = { secrets: [protections.GEMINI_SECRET], memory: '512MB' };
@@ -52,6 +54,9 @@ const GEMINI_GENERATE_URL =
 const MATCH_MAX_OUTPUT_TOKENS = 4096;
 const TRIAGE_MAX_OUTPUT_TOKENS = 1024;
 
+/** F-3: how long a successful compare/triage answer is reused for an identical request. */
+const AI_CACHE_MS = 10 * 60_000;
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Booking notifications (server-side, Blaze)
 //
@@ -62,265 +67,17 @@ const TRIAGE_MAX_OUTPUT_TOKENS = 1024;
 //  AppNotificationModel.fromFirestore expects (see app_notification_model.dart).
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Writes a single notification document, matching the app's schema. */
-async function writeNotification(db, { userId, title, body, type, bookingId }) {
-  if (!userId) return;
-  await db.collection('notifications').add({
-    userId,
-    title,
-    body,
-    type,
-    isRead: false,
-    data: { bookingId },
-    createdAt: fb.FieldValue.serverTimestamp(),
-  });
-}
-
-/** New booking request → tell the provider. */
+/** New booking request → tell the provider (events.bookingCreated; once per booking). */
 exports.onBookingCreate = functions.firestore
   .document('booking_requests/{bookingId}')
-  .onCreate(async (snap, context) => {
-    const d = snap.data() || {};
-    if (d.isMock === true) return null; // don't notify for seeded demo data
-    // Bookings created from an accepted offer are born 'accepted' and the
-    // acceptServiceApplication function sends its own notification — a generic
-    // "new booking request" here would be wrong and duplicate it.
-    if (d.fromApplication === true) return null;
-    const ownerName = d.ownerName || 'משתמש';
-    await writeNotification(fb.db(), {
-      userId: d.providerUid,
-      title: 'בקשת הזמנה חדשה',
-      body: `${ownerName} שלח/ה אליך בקשת הזמנה`,
-      type: 'bookingNew',
-      bookingId: context.params.bookingId,
-    });
-    return null;
-  });
+  .onCreate((snap, context) => events.bookingCreated(snap, context));
 
-/** Booking status change → tell the other party the right thing. */
+/** Booking status change → notify the other party; C2 auto-decline (events.bookingStatusChanged). */
 exports.onBookingStatusChange = functions.firestore
   .document('booking_requests/{bookingId}')
-  .onUpdate(async (change, context) => {
-    const before = change.before.data() || {};
-    const after = change.after.data() || {};
-    if (after.isMock === true) return null;
-    if (before.status === after.status) return null; // only act on status moves
+  .onUpdate((change, context) => events.bookingStatusChanged(change, context));
 
-    const db = fb.db();
-    const bookingId = context.params.bookingId;
-    const ownerUid = after.ownerUid;
-    const providerUid = after.providerUid;
-    const ownerName = after.ownerName || 'בעל החיות';
-    const providerName = after.providerName || 'הנותן שירות';
-    const prev = before.status;
-    const next = after.status;
-
-    let n = null;
-    if (next === 'accepted' && prev === 'pending') {
-      n = {
-        userId: ownerUid,
-        title: 'הזמנה אושרה',
-        body: `${providerName} אישר/ה את ההזמנה שלך`,
-        type: 'bookingAccepted',
-      };
-    } else if (next === 'accepted' && prev === 'awaitingConfirmation') {
-      // owner disputed the provider's completion request
-      n = {
-        userId: providerUid,
-        title: 'השירות טרם הושלם',
-        body: `${ownerName} ציין/ה שהשירות עדיין לא בוצע`,
-        type: 'bookingCompletionDisputed',
-      };
-    } else if (next === 'awaitingConfirmation') {
-      n = {
-        userId: ownerUid,
-        title: 'אישור סיום שירות',
-        body: `${providerName} סימן/ה שהשירות הושלם. אשר/י כדי לדרג את החוויה`,
-        type: 'bookingCompletionRequested',
-      };
-    } else if (next === 'completed') {
-      n = {
-        userId: providerUid,
-        title: 'השירות אושר',
-        body: `${ownerName} אישר/ה שהשירות הושלם`,
-        type: 'bookingCompleted',
-      };
-    } else if (next === 'declined') {
-      // System auto-decline (owner confirmed an overlapping booking elsewhere)
-      // is NOT a provider rejection — notify both sides with the real reason
-      // instead of the misleading "provider declined your request".
-      if (after.autoDeclined === true) {
-        await writeNotification(db, {
-          userId: ownerUid,
-          title: 'הזמנה חופפת בוטלה',
-          body: `אישרת הזמנה חופפת, לכן הבקשה אצל ${providerName} בוטלה אוטומטית`,
-          type: 'bookingCancelled',
-          bookingId,
-        });
-        await writeNotification(db, {
-          userId: providerUid,
-          title: 'בקשה בוטלה',
-          body: `${ownerName} אישר/ה הזמנה חופפת אחרת, לכן הבקשה בוטלה`,
-          type: 'bookingCancelled',
-          bookingId,
-        });
-        return null;
-      }
-      n = {
-        userId: ownerUid,
-        title: 'הזמנה נדחתה',
-        body: `${providerName} דחה/תה את ההזמנה שלך`,
-        type: 'bookingDeclined',
-      };
-    } else if (next === 'expired') {
-      // Set by the expireStaleBookings scheduler when a pending request's date
-      // passed without the provider responding. Reuse the 'bookingDeclined'
-      // notification type so the client (whose enum may not know 'expired')
-      // still renders a sensible icon and routes to the bookings screen.
-      n = {
-        userId: ownerUid,
-        title: 'בקשת הזמנה פגה',
-        body: `הבקשה אצל ${providerName} פגה מכיוון שלא אושרה במועד`,
-        type: 'bookingDeclined',
-      };
-    } else if (next === 'cancelled') {
-      // Firestore triggers don't carry the identity of who made the write,
-      // so the client stamps `cancelledBy` (validated by firestore.rules to
-      // match the actual auth.uid's role) and we use it to notify whichever
-      // party didn't do the cancelling.
-      // Phase D: cancelled by the system because one party can no longer take
-      // part (restricted account, provider verification revoked). Only the
-      // other party is told, and without the reason — that's private.
-      if (after.cancelledBy === 'system') {
-        n = after.unavailableParty === 'owner'
-          ? {
-              userId: providerUid,
-              title: 'הזמנה בוטלה',
-              body: `ההזמנה עם ${ownerName} בוטלה על ידי המערכת`,
-              type: 'bookingCancelled',
-            }
-          : {
-              userId: ownerUid,
-              title: 'הזמנה בוטלה',
-              body: `${providerName} אינו/ה זמין/ה יותר, ולכן ההזמנה בוטלה. ניתן להזמין נותן שירות אחר.`,
-              type: 'bookingCancelled',
-            };
-      } else n = after.cancelledBy === 'provider'
-        ? {
-            userId: ownerUid,
-            title: 'הזמנה בוטלה',
-            body: `${providerName} ביטל/ה את ההזמנה`,
-            type: 'bookingCancelled',
-          }
-        : {
-            userId: providerUid,
-            title: 'הזמנה בוטלה',
-            body: `${ownerName} ביטל/ה את ההזמנה`,
-            type: 'bookingCancelled',
-          };
-    }
-
-    if (n) await writeNotification(db, { ...n, bookingId });
-
-    // C2: once a provider accepts, the pet is committed for that slot — so the
-    // owner's OTHER still-pending requests that overlap it can never be honoured.
-    // Auto-decline them server-side (a client can't be trusted to, and may be
-    // offline). Only runs on the pending→accepted edge.
-    if (prev === 'pending' && next === 'accepted') {
-      await autoDeclineConflicts(db, bookingId, after);
-    }
-    return null;
-  });
-
-// ─────────────────────────────────────────────────────────────────────────────
-//  C2 — conflict resolution helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Declines every other still-pending booking of the same owner that overlaps
- * the just-accepted one. Marks them `autoDeclined: true` so onBookingStatusChange
- * sends the "overlapping booking cancelled" copy rather than "provider declined".
- */
-async function autoDeclineConflicts(db, acceptedId, accepted) {
-  const ownerUid = accepted.ownerUid;
-  if (!ownerUid) return;
-
-  const snap = await db.collection('booking_requests')
-    .where('ownerUid', '==', ownerUid)
-    .where('status', '==', 'pending')
-    .get();
-
-  const batch = db.batch();
-  let count = 0;
-  snap.forEach((doc) => {
-    if (doc.id === acceptedId) return;
-    const other = doc.data() || {};
-    if (other.isMock === true) return;
-    if (bookingsConflict(accepted, other)) {
-      batch.update(doc.ref, { status: 'declined', autoDeclined: true });
-      count++;
-    }
-  });
-  if (count > 0) await batch.commit();
-}
-
-/** Normalises a booking to a date-only [start, end] day span, or null. */
-function bookingDayRange(bk) {
-  const toDate = (ts) =>
-    ts && typeof ts.toDate === 'function' ? ts.toDate() : (ts instanceof Date ? ts : null);
-  const dateOnly = (d) =>
-    new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
-
-  if (bk.serviceType === 'sitting') {
-    const s = toDate(bk.startDate);
-    const e = toDate(bk.endDate);
-    if (!s || !e) return null;
-    return { start: dateOnly(s), end: dateOnly(e) };
-  }
-  const d = toDate(bk.requestedDate);
-  if (!d) return null;
-  return { start: dateOnly(d), end: dateOnly(d) };
-}
-
-/** 'HH:mm' → minutes since midnight, or null when unparseable. */
-function timeToMinutes(hhmm) {
-  if (!hhmm || typeof hhmm !== 'string') return null;
-  const parts = hhmm.split(':');
-  if (parts.length !== 2) return null;
-  const h = parseInt(parts[0], 10);
-  const m = parseInt(parts[1], 10);
-  if (Number.isNaN(h) || Number.isNaN(m)) return null;
-  return h * 60 + m;
-}
-
-/**
- * True when two bookings can't both be honoured:
- *  - their day spans intersect, AND
- *  - if both are single-day walks on the same day, their times are within 90
- *    minutes (two walks hours apart don't actually clash); a sitting on either
- *    side, or any multi-day overlap, always conflicts.
- */
-function bookingsConflict(a, b) {
-  const ra = bookingDayRange(a);
-  const rb = bookingDayRange(b);
-  if (!ra || !rb) return false;
-  if (ra.end < rb.start || rb.end < ra.start) return false; // disjoint days
-
-  const aWalk = a.serviceType !== 'sitting';
-  const bWalk = b.serviceType !== 'sitting';
-  const sameSingleDay = aWalk && bWalk &&
-    ra.start.getTime() === ra.end.getTime() &&
-    rb.start.getTime() === rb.end.getTime() &&
-    ra.start.getTime() === rb.start.getTime();
-
-  if (sameSingleDay) {
-    const ta = timeToMinutes(a.preferredTime);
-    const tb = timeToMinutes(b.preferredTime);
-    if (ta == null || tb == null) return true; // unknown time → assume clash
-    return Math.abs(ta - tb) < 90;
-  }
-  return true;
-}
+const { bookingsConflict } = events;
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Provider availability check (callable, Blaze)
@@ -399,34 +156,47 @@ exports.expireStaleBookings = functions.pubsub
   .schedule('every 24 hours')
   .timeZone('Asia/Jerusalem')
   .onRun(async () => {
-    const db = fb.db();
-    // Dates are stored as the service day's local midnight. A 36h grace past
-    // that instant guarantees the whole service day has elapsed regardless of
-    // the server/client timezone offset, so nothing expires a day early.
-    const GRACE_MS = 36 * 60 * 60 * 1000;
-    const now = Date.now();
-
-    const snap = await db.collection('booking_requests')
-      .where('status', '==', 'pending')
-      .get();
-
-    const batch = db.batch();
-    let count = 0;
-    snap.forEach((doc) => {
-      const b = doc.data() || {};
-      if (b.isMock === true) return;
-      const eff = bookingEffectiveInstant(b);
-      if (eff == null) return; // no date on record — nothing to expire against
-      if (now - eff > GRACE_MS) {
-        batch.update(doc.ref, { status: 'expired' });
-        count++;
-      }
-    });
-
-    if (count > 0) await batch.commit();
-    console.log(`[expireStaleBookings] expired ${count} pending booking(s)`);
+    const run = await idem.withJobLease('expireStaleBookings', { leaseMs: 60_000 }, () => expireStaleBookingsNow());
+    if (run.skipped) console.log('[expireStaleBookings] another run is in progress; skipped');
     return null;
   });
+
+/**
+ * Expires pending requests whose service day has passed. Each update is
+ * conditional on the booking not having changed since it was read
+ * (lastUpdateTime precondition): a provider accepting the request at the same
+ * moment wins, and the request is simply not expired.
+ */
+async function expireStaleBookingsNow(now = Date.now()) {
+  const db = fb.db();
+  // Dates are stored as the service day's local midnight. A 36h grace past
+  // that instant guarantees the whole service day has elapsed regardless of
+  // the server/client timezone offset, so nothing expires a day early.
+  const GRACE_MS = 36 * 60 * 60 * 1000;
+
+  const snap = await db.collection('booking_requests')
+    .where('status', '==', 'pending')
+    .get();
+
+  const due = snap.docs.filter((doc) => {
+    const b = doc.data() || {};
+    if (b.isMock === true) return false;
+    const eff = bookingEffectiveInstant(b);
+    if (eff == null) return false; // no date on record — nothing to expire against
+    return now - eff > GRACE_MS;
+  });
+  let count = 0;
+  let changed = 0;
+  await Promise.all(due.map((doc) => doc.ref.update({ status: 'expired' }, { lastUpdateTime: doc.updateTime })
+    .then(() => { count++; })
+    .catch((err) => {
+      if (err.code === 9 || err.code === 'failed-precondition' || err.code === 5) changed++; // changed or deleted meanwhile
+      else throw err;
+    })));
+  console.log(`[expireStaleBookings] expired ${count} pending booking(s)` + (changed ? `, ${changed} changed meanwhile` : ''));
+  return { expired: count, changed };
+}
+
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Service applications — owner accepts a provider's offer (server-side, Blaze)
@@ -476,6 +246,16 @@ exports.acceptServiceApplication = functions
     throw new functions.https.HttpsError(
       'permission-denied', 'Only the request owner can accept an offer.');
   }
+  // F-3: the booking id is derived from the request, so a retried call (lost
+  // response, double tap) finds the booking it already created and returns
+  // it instead of failing or creating a second one.
+  const bookingRef = db.collection('booking_requests').doc(`fromApp_${requestType}_${requestId}`);
+  if (app.status === 'accepted') {
+    const existing = await bookingRef.get();
+    if (existing.exists && existing.data().providerUid === providerUid && existing.data().ownerUid === context.auth.uid) {
+      return { success: true, bookingId: bookingRef.id };
+    }
+  }
   if (app.status !== 'pending') {
     throw new functions.https.HttpsError(
       'failed-precondition', 'This offer was already handled.');
@@ -498,7 +278,6 @@ exports.acceptServiceApplication = functions
       ? req.petImageUrls[0]
       : null);
 
-  const bookingRef = db.collection('booking_requests').doc();
   const booking = {
     ownerUid: req.ownerUid,
     ownerName: req.ownerName || '',
@@ -528,40 +307,49 @@ exports.acceptServiceApplication = functions
     createdAt: fb.FieldValue.serverTimestamp(),
   };
 
-  // Other still-pending offers on this request → auto-refused.
-  const pendingSnap = await appsRef.where('status', '==', 'pending').get();
-
-  const batch = db.batch();
-  batch.set(bookingRef, booking);
-  batch.update(appRef, { status: 'accepted' });
-  batch.update(requestRef, { status: 'taken' });
-  const losers = [];
-  pendingSnap.forEach((doc) => {
-    if (doc.id === providerUid) return;
-    losers.push(doc.data());
-    batch.update(doc.ref, {
+  // F-3: the offer check and every write happen in one transaction, so two
+  // concurrent accepts (two devices, a double tap) can't both create a
+  // booking, and the notifications commit together with the booking.
+  const ownerName = req.ownerName || 'בעל החיה';
+  const outcome = await db.runTransaction(async (tx) => {
+    const [appNow, bookingNow] = await tx.getAll(appRef, bookingRef);
+    const pendingSnap = await tx.get(appsRef.where('status', '==', 'pending'));
+    if (bookingNow.exists) {
+      return { replay: bookingNow.data().providerUid === providerUid };
+    }
+    if (!appNow.exists || (appNow.data() || {}).status !== 'pending') return { handled: true };
+    const losers = pendingSnap.docs.filter((doc) => doc.id !== providerUid);
+    const plan = idem.notificationPlan(`accept:${requestType}/${requestId}`, [
+      {
+        userId: providerUid,
+        title: 'ההצעה שלך אושרה',
+        body: `${ownerName} אישר/ה את ההצעה שלך ויצר/ה הזמנה`,
+        type: 'bookingAccepted',
+        bookingId: bookingRef.id,
+      },
+      ...losers.map((doc) => ({
+        userId: (doc.data() || {}).providerUid,
+        title: 'ההצעה לא נבחרה',
+        body: `${ownerName} בחר/ה בספק אחר לבקשה`,
+        type: 'bookingDeclined',
+        bookingId: bookingRef.id,
+      })).filter((n) => n.userId),
+    ]);
+    await plan.load(tx);
+    tx.set(bookingRef, booking);
+    tx.update(appRef, { status: 'accepted' });
+    tx.update(requestRef, { status: 'taken' });
+    losers.forEach((doc) => tx.update(doc.ref, {
       status: 'refused',
       refusalReason: 'בעל החיה בחר בספק אחר',
-    });
+    }));
+    plan.write(tx);
+    return { created: true };
   });
-  await batch.commit();
-
-  // Notifications (best-effort, after the writes land).
-  const ownerName = req.ownerName || 'בעל החיה';
-  await writeNotification(db, {
-    userId: providerUid,
-    title: 'ההצעה שלך אושרה',
-    body: `${ownerName} אישר/ה את ההצעה שלך ויצר/ה הזמנה`,
-    type: 'bookingAccepted',
-    bookingId: bookingRef.id,
-  });
-  await Promise.all(losers.map((l) => writeNotification(db, {
-    userId: l.providerUid,
-    title: 'ההצעה לא נבחרה',
-    body: `${ownerName} בחר/ה בספק אחר לבקשה`,
-    type: 'bookingDeclined',
-    bookingId: bookingRef.id,
-  })));
+  if (outcome.handled || outcome.replay === false) {
+    throw new functions.https.HttpsError(
+      'failed-precondition', 'This offer was already handled.');
+  }
 
   return { success: true, bookingId: bookingRef.id };
 });
@@ -580,66 +368,7 @@ exports.acceptServiceApplication = functions
 // ─────────────────────────────────────────────────────────────────────────────
 exports.onReviewWrite = functions.firestore
   .document('reviews/{reviewId}')
-  .onWrite(async (change, context) => {
-    const after = change.after.exists ? change.after.data() : null;
-    if (!after) return null; // review deletes don't affect aggregates here
-    if (after.isMock === true) return null;
-
-    const providerId = after.providerId;
-    if (!providerId) return null;
-
-    const before = change.before.exists ? change.before.data() : null;
-    const isNew = !before;
-    const oldRating = before ? Number(before.rating) : null;
-    const newRating = Number(after.rating);
-
-    // Rating unchanged (e.g. a comment-only edit) — nothing to recompute.
-    if (!isNew && oldRating === newRating) return null;
-
-    const db = fb.db();
-    const providerRef = db.collection('users').doc(providerId);
-
-    const [sittingServicesQuery, walkServicesQuery] = await Promise.all([
-      db.collection('sitting_services').where('providerUid', '==', providerId).get(),
-      db.collection('walk_services').where('providerUid', '==', providerId).get(),
-    ]);
-
-    await db.runTransaction(async (transaction) => {
-      const providerSnap = await transaction.get(providerRef);
-      const providerData = providerSnap.data() || {};
-      const currentAvg = Number(providerData.ratingAverage) || 0;
-      const currentCount = Number(providerData.reviewCount) || 0;
-
-      let newAvg;
-      let newCount;
-      if (isNew) {
-        newCount = currentCount + 1;
-        newAvg = (currentAvg * currentCount + newRating) / newCount;
-        transaction.set(providerRef, { ratingAverage: newAvg, reviewCount: newCount }, { merge: true });
-      } else {
-        newCount = currentCount;
-        newAvg = currentCount > 0
-          ? (currentAvg * currentCount - oldRating + newRating) / currentCount
-          : newRating;
-        transaction.set(providerRef, { ratingAverage: newAvg }, { merge: true });
-      }
-
-      for (const doc of [...sittingServicesQuery.docs, ...walkServicesQuery.docs]) {
-        transaction.update(doc.ref, { rating: newAvg, reviewCount: newCount });
-      }
-    });
-
-    if (isNew) {
-      await writeNotification(db, {
-        userId: providerId,
-        title: 'חוות דעת חדשה',
-        body: `קיבלת חוות דעת עם דירוג ${newRating} כוכבים`,
-        type: 'newReview',
-        bookingId: after.bookingId,
-      });
-    }
-    return null;
-  });
+  .onWrite((change, context) => events.reviewWritten(change, context));
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Chat push notifications (server-side, Blaze)
@@ -652,110 +381,9 @@ exports.onReviewWrite = functions.firestore
 //  recipient's registered tokens and actually sends the push, the same way
 //  onReviewWrite owns the review notification.
 // ─────────────────────────────────────────────────────────────────────────────
-/** How long onMessageCreate waits before its second preview/notification scrub. */
-const MESSAGE_SCRUB_RETRY_MS = Number(process.env.MESSAGE_SCRUB_RETRY_MS || 4000);
-
-/**
- * STORE-4: removes a hidden message's text from the conversation preview and
- * from the recipient's in-app "new message" notifications (the sending client
- * writes both; it shortens the notification body to 80 characters).
- */
-async function scrubMessagePreview(db, convoRef, recipientId, conversationId, text) {
-  const preview = text.length > 80 ? text.substring(0, 80) : text;
-  await db.runTransaction(async (tx) => {
-    const c = await tx.get(convoRef);
-    if (c.exists && (c.data().lastMessage === text || c.data().lastMessage === preview)) {
-      tx.update(convoRef, { lastMessage: moderation.HIDDEN_PLACEHOLDER });
-    }
-  }).catch((e) => console.error('[onMessageCreate] preview cleanup failed:', e.code || e.message));
-  const notes = await db.collection('notifications')
-    .where('userId', '==', recipientId).where('data.conversationId', '==', conversationId).get()
-    .catch(() => null);
-  if (notes) {
-    await Promise.all(notes.docs
-      .filter((n) => n.data().type === 'newMessage' && (n.data().body === preview || n.data().body === text))
-      .map((n) => n.ref.delete().catch(() => {})));
-  }
-}
-
 exports.onMessageCreate = functions.firestore
   .document('conversations/{conversationId}/messages/{messageId}')
-  .onCreate(async (snap, context) => {
-    const msg = snap.data() || {};
-    // Context cards (offer-sheet previews) carry no human-readable text and
-    // never drive the in-app notification either — nothing to push.
-    if (msg.type === 'context' || !msg.text) return null;
-
-    const db = fb.db();
-    const conversationId = context.params.conversationId;
-    const convoSnap = await db.collection('conversations').doc(conversationId).get();
-    const convo = convoSnap.data();
-    if (!convo) return null;
-
-    const participants = convo.participants || [];
-    const recipientId = participants.find((uid) => uid !== msg.senderId);
-    if (!recipientId) return null;
-
-    // STORE-4: offensive messages are hidden and reported, and never pushed.
-    const hits = await moderation.screenNewContent({
-      ref: snap.ref, text: msg.text, type: 'message', targetId: context.params.messageId,
-      parentId: conversationId, authorUid: msg.senderId,
-    });
-    if (hits.length > 0) {
-      // The sender's client also wrote the text into the thread preview and
-      // the recipient's in-app notification — take it out of both. The
-      // client's writes can land after this runs, so a second pass follows a
-      // few seconds later.
-      await scrubMessagePreview(db, convoSnap.ref, recipientId, conversationId, msg.text);
-      await new Promise((r) => setTimeout(r, MESSAGE_SCRUB_RETRY_MS));
-      await scrubMessagePreview(db, convoSnap.ref, recipientId, conversationId, msg.text);
-      return null;
-    }
-
-    // STORE-4: a block made between the message being written and this
-    // trigger running (or an older build's send racing the block) — no push.
-    if (await trust.isBlockedEitherWay(msg.senderId, recipientId)) return null;
-
-    // Push tokens live in the private account doc (SEC-1); during the
-    // migration window a legacy copy may still sit on the public profile.
-    const recipientRef = db.collection('users').doc(recipientId);
-    const accountRef = recipientRef.collection('private').doc('account');
-    const [profileSnap, accountSnap] = await db.getAll(recipientRef, accountRef);
-    const tokens = [...new Set([
-      ...(accountSnap.data()?.fcmTokens || []),
-      ...(profileSnap.data()?.fcmTokens || []),
-    ])];
-    if (tokens.length === 0) return null;
-
-    const senderName = msg.senderName || 'משתמש';
-    const body = msg.text.length > 80 ? `${msg.text.slice(0, 80)}…` : msg.text;
-
-    const response = await fb.messaging().sendEachForMulticast({
-      tokens,
-      notification: { title: senderName, body },
-      // `otherName` is what NotificationShell/_navigateTo read to label the chat
-      // header on tap — from the recipient's side, the sender is the "other"
-      // person. Without it, tapping a push opened the chat with a blank name.
-      data: { type: 'newMessage', conversationId, otherName: senderName },
-    });
-
-    // Prune tokens FCM reports as dead (uninstalled app, expired registration)
-    // so they stop being retried on every future message.
-    const deadTokens = [];
-    response.responses.forEach((r, i) => {
-      const code = r.error?.code;
-      if (code === 'messaging/invalid-registration-token' ||
-          code === 'messaging/registration-token-not-registered') {
-        deadTokens.push(tokens[i]);
-      }
-    });
-    if (deadTokens.length > 0) {
-      const prune = { fcmTokens: fb.FieldValue.arrayRemove(...deadTokens) };
-      if (accountSnap.exists) await accountRef.update(prune);
-      if (profileSnap.data()?.fcmTokens) await recipientRef.update(prune);
-    }
-    return null;
-  });
+  .onCreate((snap, context) => events.messageCreated(snap, context));
 
 /**
  * Keeps posts/{postId}.commentCount in sync with its comments subcollection.
@@ -1145,35 +773,48 @@ exports.compareLostFoundPair = functions
 
     const key = protections.geminiKey();
     await protections.assertAiAvailable();
-
-    // Images are downloaded and normalized before anything is charged.
-    const [image1, image2] = await Promise.all([_fetchImage(post1.imageUrl), _fetchImage(post2.imageUrl)]);
-    if (!image1 || !image2) {
-      throw new functions.https.HttpsError(
-        'failed-precondition', 'An image could not be processed.', { reason: 'image_unusable' });
-    }
-
     await trust.requireActiveAccount(uid);
-    await protections.consumeQuota(uid, 'compareLostFoundPair');
 
-    let result;
-    try {
-      result = await _compareImages(image1, image2, key, _daysBetween(post1.createdAt, post2.createdAt));
-    } catch (err) {
-      if (err instanceof gemini.AiUnavailableError) throw protections.aiUnavailableError(err.kind);
-      throw new functions.https.HttpsError('internal', 'AI comparison failed.', { reason: 'ai_failed' });
-    }
-    if (!result) {
+    // F-3: one Gemini call per (caller, pair, post versions). A double tap or
+    // retry within AI_CACHE_MS gets the stored answer and is not charged; an
+    // identical request while one is running waits for it instead of paying
+    // again. A changed post (new version) is compared afresh.
+    const aiKey = `ai_compare:${uid}:${postId1}|${postId2}:` +
+      `${idem.versionOf(snap1)}|${idem.versionOf(snap2)}:${GEMINI_MODEL}`;
+    const once = await idem.aiOnce(aiKey, { leaseMs: 125_000, cacheMs: AI_CACHE_MS, waitMs: 90_000 }, async () => {
+      // Images are downloaded and normalized before anything is charged.
+      const [image1, image2] = await Promise.all([_fetchImage(post1.imageUrl), _fetchImage(post2.imageUrl)]);
+      if (!image1 || !image2) {
+        throw new functions.https.HttpsError(
+          'failed-precondition', 'An image could not be processed.', { reason: 'image_unusable' });
+      }
+
+      await protections.consumeQuota(uid, 'compareLostFoundPair');
+
+      let result;
+      try {
+        result = await _compareImages(image1, image2, key, _daysBetween(post1.createdAt, post2.createdAt));
+      } catch (err) {
+        if (err instanceof gemini.AiUnavailableError) throw protections.aiUnavailableError(err.kind);
+        throw new functions.https.HttpsError('internal', 'AI comparison failed.', { reason: 'ai_failed' });
+      }
+      if (!result) {
+        throw new functions.https.HttpsError(
+          'internal', 'The AI returned an invalid answer.', { reason: 'ai_invalid_response' });
+      }
+
+      return {
+        isMatch: result.confidence >= MATCH_THRESHOLD,
+        confidence: result.confidence,
+        reason: result.reason,
+        comparisonTable: result.comparisonTable,
+      };
+    });
+    if (once.busy) {
       throw new functions.https.HttpsError(
-        'internal', 'The AI returned an invalid answer.', { reason: 'ai_invalid_response' });
+        'failed-precondition', 'This comparison is already running.', { reason: 'ai_in_progress' });
     }
-
-    return {
-      isMatch: result.confidence >= MATCH_THRESHOLD,
-      confidence: result.confidence,
-      reason: result.reason,
-      comparisonTable: result.comparisonTable,
-    };
+    return once.result;
   });
 
 /**
@@ -1614,7 +1255,23 @@ exports.triageReport = functions
 
   const geminiKey = protections.geminiKey();
   await protections.assertAiAvailable();
-  await protections.consumeQuota(context.auth.uid, 'triageReport');
+
+  // F-3: identical triage requests (same admin, same report text) share one
+  // Gemini call: cached for AI_CACHE_MS, and a concurrent duplicate waits.
+  const aiKey = `ai_triage:${context.auth.uid}:` +
+    `${idem.hashId(JSON.stringify([type, reason, content]))}:${GEMINI_MODEL}`;
+  const once = await idem.aiOnce(aiKey, { leaseMs: 65_000, cacheMs: AI_CACHE_MS, waitMs: 45_000 },
+    () => _triageOnce(context.auth.uid, geminiKey, { type, reason, content }));
+  if (once.busy) {
+    throw new functions.https.HttpsError(
+      'failed-precondition', 'This triage is already running.', { reason: 'ai_in_progress' });
+  }
+  return once.result;
+});
+
+/** One charged triage call (quota, then Gemini). */
+async function _triageOnce(uid, geminiKey, { type, reason, content }) {
+  await protections.consumeQuota(uid, 'triageReport');
 
   const hasContent = content.trim().length > 0;
   // Cap content length to keep the request small and cheap.
@@ -1685,7 +1342,7 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
     action: TRIAGE_ACTIONS.includes(action) ? action : 'escalate',
     rationale: String(parsed.rationale || '').trim(),
   };
-});
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Admin — role assignment (server-side, Blaze)
@@ -1915,8 +1572,9 @@ exports.accountDeletionMaintenance = functions
   .pubsub.schedule('every 60 minutes')
   .timeZone('Asia/Jerusalem')
   .onRun(async () => {
-    const r = await accounts.accountDeletionMaintenance();
-    console.log('[accountDeletionMaintenance]', JSON.stringify(r));
+    const run = await idem.withJobLease('accountDeletionMaintenance', { leaseMs: 540_000 },
+      () => accounts.accountDeletionMaintenance());
+    console.log('[accountDeletionMaintenance]', run.skipped ? 'another run is in progress; skipped' : JSON.stringify(run.result));
     return null;
   });
 
@@ -2025,7 +1683,10 @@ exports.purgeVerificationDocuments = functions
       console.log('[purgeVerificationDocuments] disabled (system/privacy.verificationPurgeEnabled != true)');
       return null;
     }
-    const r = await accounts.purgeVerificationDocuments();
+    const run = await idem.withJobLease('purgeVerificationDocuments', { leaseMs: 540_000 },
+      () => accounts.purgeVerificationDocuments());
+    if (run.skipped) { console.log('[purgeVerificationDocuments] another run is in progress; skipped'); return null; }
+    const r = run.result;
     console.log(`[purgeVerificationDocuments] purged ${r.purged} (failed ${r.failed})`);
     return null;
   });
@@ -2066,9 +1727,17 @@ exports.trustMaintenance = functions
   .pubsub.schedule('every 60 minutes')
   .timeZone('Asia/Jerusalem')
   .onRun(async () => {
-    const expired = await trust.expireSuspensions();
-    const reconciled = await trust.reconcileRestrictedAccounts();
-    console.log('[trustMaintenance]', JSON.stringify({ expired, reconciled }));
+    const run = await idem.withJobLease('trustMaintenance', { leaseMs: 300_000 }, async () => {
+      const expired = await trust.expireSuspensions();
+      const reconciled = await trust.reconcileRestrictedAccounts();
+      // F-3: bounded clean-up of expired idempotency records (system_events).
+      const eventsSwept = await idem.sweepExpired().catch((e) => {
+        console.error('[trustMaintenance] event-ledger sweep failed:', protections.sanitize(e, 160));
+        return null;
+      });
+      return { expired, reconciled, eventsSwept };
+    });
+    console.log('[trustMaintenance]', run.skipped ? 'another run is in progress; skipped' : JSON.stringify(run.result));
     return null;
   });
 
@@ -2220,6 +1889,10 @@ exports.onReportCreate = functions.firestore
   .onCreate(async (snap, context) => {
     const r = snap.data() || {};
     if (r.isMock === true || r.reporterId === 'system' || !r.reporterId) return null;
+    // F-3: a repeated delivery after the report was already closed by this
+    // trigger (rate limit, self-report) does nothing — no second quota unit.
+    const current = (await snap.ref.get()).data();
+    if (!current || current.rateLimited === true || current.selfReport === true) return null;
     // The rules refuse a report naming the reporter as reportedUid, but a
     // client can leave reportedUid out — look up who actually wrote the
     // content. Reports on your own content are closed; for the rest the

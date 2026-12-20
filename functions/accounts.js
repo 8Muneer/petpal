@@ -434,20 +434,27 @@ async function accountDeletionMaintenance(now = Date.now()) {
  */
 async function cleanUpAfterAuthDeletion(uid, now = Date.now()) {
   const jobRef = db().collection('account_deletions').doc(uid);
-  const job = (await jobRef.get()).data();
-  if (job) {
-    const last = job.lastAttemptAt && job.lastAttemptAt.toMillis ? job.lastAttemptAt.toMillis() : 0;
-    if (job.status === 'completed') return 'skipped';
-    if (job.status === 'in_progress' && now - last < DELETION_LEASE_MS) return 'skipped';
-  }
-  await jobRef.set({
-    status: 'in_progress',
-    source: 'auth_deleted',
-    startedAt: (job && job.startedAt) || fb.Timestamp.fromMillis(now),
-    lastAttemptAt: fb.Timestamp.fromMillis(now),
-    attempts: FieldValue.increment(1),
-    expireAt: fb.Timestamp.fromMillis(now + 90 * 86_400_000),
-  }, { merge: true });
+  // F-3: claimed in a transaction, so two deliveries of the same Auth event
+  // (at least once) can't both run the deletion at the same time.
+  const claimed = await db().runTransaction(async (tx) => {
+    const snap = await tx.get(jobRef);
+    const job = snap.exists ? snap.data() : null;
+    if (job) {
+      const last = job.lastAttemptAt && job.lastAttemptAt.toMillis ? job.lastAttemptAt.toMillis() : 0;
+      if (job.status === 'completed') return false;
+      if (job.status === 'in_progress' && now - last < DELETION_LEASE_MS) return false;
+    }
+    tx.set(jobRef, {
+      status: 'in_progress',
+      source: 'auth_deleted',
+      startedAt: (job && job.startedAt) || fb.Timestamp.fromMillis(now),
+      lastAttemptAt: fb.Timestamp.fromMillis(now),
+      attempts: FieldValue.increment(1),
+      expireAt: fb.Timestamp.fromMillis(now + 90 * 86_400_000),
+    }, { merge: true });
+    return true;
+  });
+  if (!claimed) return 'skipped';
   try {
     const steps = await deleteAccountData(uid);
     await jobRef.set({
@@ -479,10 +486,12 @@ async function reportAdminAuthDeletion(uid, now = Date.now()) {
   try {
     const admins = await db().collection('users').where('role', '==', 'admin').get();
     const remaining = admins.docs.filter((doc) => doc.id !== uid && isRealAdmin(doc)).length;
-    await db().collection('admin_audit').add({
+    // F-3: one audit entry per deleted admin sign-in, however often the
+    // event is delivered (uids are never reused).
+    await db().collection('admin_audit').doc(`admin_signin_deleted_${uid}`).create({
       action: 'admin_signin_deleted', targetUid: uid, remainingRealAdmins: remaining,
       createdAt: fb.Timestamp.fromMillis(now),
-    });
+    }).catch((e) => { if (e.code !== 6 && e.code !== 'already-exists') throw e; });
     if (remaining === 0) {
       await db().collection('system').doc('alerts').set({
         noAdmin: { since: fb.Timestamp.fromMillis(now), lastAdminUid: uid },

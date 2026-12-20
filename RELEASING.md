@@ -45,6 +45,16 @@ inside firebase-admin's own range) and `test/dependencies.test.js` fails if any
 installed package stops supporting the running Node version. Remove the
 override when the functions move to Node 24.
 
+### Event ledger (`system_events`)
+
+Since Phase F-3, Cloud Functions record processed events, push leases, job
+leases and short-lived AI results in the server-only `system_events`
+collection (see `functions/idempotency.js`). Every record has an `expireAt`
+field (10 days; AI results 10 minutes), and `trustMaintenance` deletes up to
+400 expired records per hourly run. A Firestore TTL policy on
+`system_events.expireAt` would make this automatic; enabling it is a production
+change that needs the owner's approval.
+
 The Firebase emulators need **Java 21 or newer**. Every emulator script starts
 through `functions/scripts/with-java21.cjs`. It sets `JAVA_HOME`/`PATH` for that
 one command, using the first Java 21+ it finds in this order:
