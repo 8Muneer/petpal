@@ -34,7 +34,7 @@
 //  detects it (audit + system/alerts.noAdmin + a CRITICAL log line).
 // ─────────────────────────────────────────────────────────────────────────────
 
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 const trust = require('../trust');
 const accounts = require('../accounts');
 
@@ -75,13 +75,13 @@ function refusalFor(profile, authUser, args, realAdmins) {
 
 async function run(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
-  if (!admin.apps.length) admin.initializeApp({ projectId: args.project });
-  const db = admin.firestore();
+  fb.initApp({ projectId: args.project });
+  const db = fb.db();
   const result = { mode: args.apply ? 'APPLY' : 'DRY RUN', realAdmins: 0, eligible: false, changed: false, refusal: null };
 
   result.realAdmins = await accounts.countRealAdmins();
   let authUser = null;
-  try { authUser = await admin.auth().getUser(args.uid); } catch (e) { if (e.code !== 'auth/user-not-found') throw e; }
+  try { authUser = await fb.auth().getUser(args.uid); } catch (e) { if (e.code !== 'auth/user-not-found') throw e; }
   result.refusal = refusalFor(await trust.profileOf(args.uid), authUser, args, result.realAdmins);
   result.eligible = result.refusal === null;
   if (!result.eligible || !args.apply) return result;
@@ -100,7 +100,7 @@ async function run(argv = process.argv.slice(2)) {
 
   await trust.mergeClaims(args.uid, { role: 'admin' });
   await db.collection('system').doc('alerts').set(
-    { noAdmin: admin.firestore.FieldValue.delete() }, { merge: true });
+    { noAdmin: fb.FieldValue.delete() }, { merge: true });
   await db.collection('admin_audit').add({
     action: 'restore_admin',
     actorUid: 'operator',
@@ -109,7 +109,7 @@ async function run(argv = process.argv.slice(2)) {
     previousRole,
     forced: args.force,
     realAdminsBefore: result.realAdmins,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: fb.FieldValue.serverTimestamp(),
   });
   result.changed = true;
   return result;

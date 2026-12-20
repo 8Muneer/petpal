@@ -18,7 +18,7 @@ const test = require('firebase-functions-test')({ projectId: 'demo-petpal', stor
 const myFunctions = require('../index.js');
 const accounts = require('../accounts.js');
 const migrate = require('../scripts/phase-c-migrate.js');
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 const { initializeTestEnvironment } = require('@firebase/rules-unit-testing');
 const { ref, uploadBytes, getBytes, getDownloadURL } = require('firebase/storage');
 const { doc, deleteDoc } = require('firebase/firestore');
@@ -33,8 +33,8 @@ function report(name, ok, extra) {
 }
 async function denied(p) { try { await p; return false; } catch (_) { return true; } }
 
-const db = () => admin.firestore();
-const bucket = () => admin.storage().bucket(BUCKET);
+const db = () => fb.db();
+const bucket = () => fb.storage().bucket(BUCKET);
 const exists = async (p) => (await db().doc(p).get()).exists;
 const fileExists = async (p) => (await bucket().file(p).exists())[0];
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]); // synthetic, not a real document
@@ -118,7 +118,7 @@ async function main() {
     accounts.verificationImagePath({ userId: 'u', documents: ['x', '../../etc'] }, 'selfie') === 'selfie_photos/u' &&
     accounts.verificationImagePath({ userId: 'u' }, 'passport') === null);
   await db().doc('verification_requests/reqPurged').set({ userId: 'provX', status: 'approved',
-    documentsPurgedAt: admin.firestore.Timestamp.now() });
+    documentsPurgedAt: fb.Timestamp.now() });
   let purgedReason = null;
   try { await viewImage({ requestId: 'reqPurged', kind: 'id' }, freshCtx('admin1')); } catch (e) { purgedReason = e.details?.reason; }
   report('purged documents are reported as such (admin dialog shows the purged notice)', purgedReason === 'documents_purged');
@@ -140,7 +140,7 @@ async function main() {
 
   // ── Legacy app: client-side account deletion now completes ────────────────
   // Old builds: delete own posts, then the profile doc, then the Auth user.
-  await admin.auth().createUser({ uid: 'oldApp', email: 'old@example.test' });
+  await fb.auth().createUser({ uid: 'oldApp', email: 'old@example.test' });
   const d = db();
   await d.doc('users/oldApp').set({ name: 'Old', role: 'petOwner' });
   await d.doc('users/oldApp/private/account').set({ email: 'old@example.test', fcmTokens: ['t'] });
@@ -148,7 +148,7 @@ async function main() {
   await d.doc('notifications/oldN').set({ userId: 'oldApp' });
   const clientDb = env.authenticatedContext('oldApp', { email: 'old@example.test' }).firestore();
   report('legacy step 2 (own profile doc delete) is allowed', !(await denied(deleteDoc(doc(clientDb, 'users/oldApp')))));
-  await admin.auth().deleteUser('oldApp'); // legacy step 3: user.delete()
+  await fb.auth().deleteUser('oldApp'); // legacy step 3: user.delete()
   const onAuthDel = test.wrap(myFunctions.onAuthUserDeleted);
   await onAuthDel({ uid: 'oldApp' });
   const ob = (await d.doc('booking_requests/oldB').get()).data();
@@ -160,7 +160,7 @@ async function main() {
     oj.status === 'completed' && oj.source === 'auth_deleted' && oj.swept === false);
 
   // deleteAccount itself deletes Auth too: the trigger must not run twice.
-  await admin.auth().createUser({ uid: 'newApp' });
+  await fb.auth().createUser({ uid: 'newApp' });
   await d.doc('users/newApp').set({ name: 'New', role: 'petOwner' });
   await test.wrap(myFunctions.deleteAccount)({}, freshCtx('newApp'));
   const before = (await d.doc('account_deletions/newApp').get()).data();
@@ -168,7 +168,7 @@ async function main() {
     (await d.doc('account_deletions/newApp').get()).data().attempts === before.attempts);
 
   // ── Recovery: failed / interrupted deletions finish automatically ─────────
-  await admin.auth().createUser({ uid: 'flaky' });
+  await fb.auth().createUser({ uid: 'flaky' });
   await d.doc('users/flaky').set({ name: 'F', role: 'petOwner' });
   await d.doc('notifications/flakyN').set({ userId: 'flaky' });
   const proto = Object.getPrototypeOf(bucket());
@@ -177,30 +177,30 @@ async function main() {
   try { await accounts.deleteAccountForUser('flaky'); } catch (_) { /* expected */ }
   proto.deleteFiles = realDF;
   report('setup: deletion failed part-way, Auth account still exists',
-    (await d.doc('account_deletions/flaky').get()).data().status === 'failed' && !!(await admin.auth().getUser('flaky')));
+    (await d.doc('account_deletions/flaky').get()).data().status === 'failed' && !!(await fb.auth().getUser('flaky')));
   const m1 = await accounts.accountDeletionMaintenance();
   let flakyGone = false;
-  try { await admin.auth().getUser('flaky'); } catch (e) { flakyGone = e.code === 'auth/user-not-found'; }
+  try { await fb.auth().getUser('flaky'); } catch (e) { flakyGone = e.code === 'auth/user-not-found'; }
   report('maintenance retries a failed deletion to completion (Auth deleted last)',
     m1.completed >= 1 && flakyGone && !(await exists('users/flaky')) &&
     (await d.doc('account_deletions/flaky').get()).data().status === 'completed');
 
-  await admin.auth().createUser({ uid: 'crashed' });
+  await fb.auth().createUser({ uid: 'crashed' });
   await d.doc('users/crashed').set({ name: 'C', role: 'petOwner' });
   await d.doc('account_deletions/crashed').set({ status: 'in_progress', attempts: 1,
-    lastAttemptAt: admin.firestore.Timestamp.fromMillis(Date.now() - 30 * 60_000) });
+    lastAttemptAt: fb.Timestamp.fromMillis(Date.now() - 30 * 60_000) });
   await accounts.accountDeletionMaintenance();
   report('maintenance resumes a run that died (lease expired)', !(await exists('users/crashed')));
 
   await d.doc('account_deletions/fresh').set({ status: 'in_progress', attempts: 1,
-    lastAttemptAt: admin.firestore.Timestamp.fromMillis(Date.now()) });
+    lastAttemptAt: fb.Timestamp.fromMillis(Date.now()) });
   await d.doc('users/fresh').set({ name: 'Fr', role: 'petOwner' });
   await accounts.accountDeletionMaintenance();
   report('maintenance leaves a run that is still going alone', await exists('users/fresh'));
 
   // Last admin: retry stops, nothing deleted.
   for (const x of (await d.collection('users').where('role', '==', 'admin').get()).docs) await x.ref.update({ role: 'petOwner' });
-  await admin.auth().createUser({ uid: 'soleAdmin' });
+  await fb.auth().createUser({ uid: 'soleAdmin' });
   await d.doc('users/soleAdmin').set({ name: 'SA', role: 'admin' });
   await d.doc('account_deletions/soleAdmin').set({ status: 'failed', attempts: 1 });
   await accounts.accountDeletionMaintenance();
@@ -216,7 +216,7 @@ async function main() {
   report('maintenance includes the post-deletion sweep', swept.swept >= 1, JSON.stringify(swept));
 
   // ── Retention job: OFF unless switched on ──────────────────────────────────
-  const old = admin.firestore.Timestamp.fromMillis(Date.now() - 40 * 86_400_000);
+  const old = fb.Timestamp.fromMillis(Date.now() - 40 * 86_400_000);
   await bucket().file('id_photos/retained').save(Buffer.from(JPEG), { resumable: false, contentType: 'image/jpeg' });
   await d.doc('verification_requests/retained').set({ userId: 'retained', status: 'approved', requestedAt: old,
     resolvedAt: old, idPhotoPath: 'id_photos/retained' });

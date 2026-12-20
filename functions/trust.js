@@ -32,10 +32,10 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 const functions = require('firebase-functions/v1');
-const admin = require('firebase-admin');
+const fb = require('./firebase');
 
-const { FieldValue, Timestamp } = admin.firestore;
-function db() { return admin.firestore(); }
+const { FieldValue, Timestamp } = fb;
+function db() { return fb.db(); }
 
 /** Server-only profile fields (see firestore.rules). */
 const RESTRICTION_FIELDS = ['isActive', 'suspendedUntil', 'restriction'];
@@ -114,12 +114,12 @@ async function isBlockedEitherWay(a, b) {
  * side by side.
  */
 async function mergeClaims(uid, patch) {
-  const user = await admin.auth().getUser(uid);
+  const user = await fb.auth().getUser(uid);
   const claims = { ...(user.customClaims || {}) };
   for (const [k, v] of Object.entries(patch)) {
     if (v === null || v === undefined) delete claims[k]; else claims[k] = v;
   }
-  await admin.auth().setCustomUserClaims(uid, claims);
+  await fb.auth().setCustomUserClaims(uid, claims);
 }
 
 /** The `restrictedUntil` claim value for a profile (null = no claim). */
@@ -133,7 +133,7 @@ function restrictionClaimFor(data, now = Date.now()) {
 async function syncRestrictionClaim(uid, now = Date.now()) {
   const value = restrictionClaimFor(await profileOf(uid), now);
   try {
-    const user = await admin.auth().getUser(uid);
+    const user = await fb.auth().getUser(uid);
     const current = (user.customClaims || {}).restrictedUntil;
     if ((current === undefined ? null : current) === value) return value; // already right — no write
     await mergeClaims(uid, { restrictedUntil: value });
@@ -431,7 +431,7 @@ async function setUserRestriction({ actorUid, targetUid, action, days, reasonCod
     // Existing sessions: the next token refresh fails, so the client has to
     // sign in again and gets a token carrying the claim. Firestore rules
     // already deny the restricted account's writes from this moment on.
-    await admin.auth().revokeRefreshTokens(targetUid).catch((e) => {
+    await fb.auth().revokeRefreshTokens(targetUid).catch((e) => {
       if (e.code !== 'auth/user-not-found') throw e;
     });
   }

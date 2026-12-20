@@ -8,7 +8,7 @@ import 'poi_filters_provider.dart';
 part 'poi_provider.g.dart';
 
 @riverpod
-Future<List<POI>> nearbyPOIs(NearbyPOIsRef ref, {POIType? type}) async {
+Future<List<POI>> nearbyPOIs(Ref ref, {POIType? type}) async {
   final repository = ref.watch(poiRepositoryProvider);
 
   // Watch the single locationProvider so all nearby-POI queries always use
@@ -43,13 +43,13 @@ Future<List<POI>> nearbyPOIs(NearbyPOIsRef ref, {POIType? type}) async {
 }
 
 @riverpod
-Stream<List<POI>> allPOIs(AllPOIsRef ref) {
+Stream<List<POI>> allPOIs(Ref ref) {
   final repository = ref.watch(poiRepositoryProvider);
   return repository.watchAllPOIs();
 }
 
 @riverpod
-Future<POI?> poiById(PoiByIdRef ref, String id) async {
+Future<POI?> poiById(Ref ref, String id) async {
   final repository = ref.watch(poiRepositoryProvider);
 
   // Fetch the POI directly by document ID instead of scanning the nearby list.
@@ -76,7 +76,7 @@ class POIFilter extends _$POIFilter {
 }
 
 @riverpod
-Future<List<POI>> topRatedPOIs(TopRatedPOIsRef ref, {required POIType type}) async {
+Future<List<POI>> topRatedPOIs(Ref ref, {required POIType type}) async {
   final allPOIs = await ref.watch(nearbyPOIsProvider(type: type).future);
   final sorted = [...allPOIs]..sort((a, b) => b.rating.compareTo(a.rating));
   return sorted.take(10).toList();

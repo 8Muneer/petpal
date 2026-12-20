@@ -1,7 +1,7 @@
 const functions = require('firebase-functions/v1');
-const admin = require('firebase-admin');
+const fb = require('./firebase');
 
-admin.initializeApp();
+fb.initApp();
 
 const protections = require('./protections');
 const gemini = require('./gemini');
@@ -72,7 +72,7 @@ async function writeNotification(db, { userId, title, body, type, bookingId }) {
     type,
     isRead: false,
     data: { bookingId },
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: fb.FieldValue.serverTimestamp(),
   });
 }
 
@@ -87,7 +87,7 @@ exports.onBookingCreate = functions.firestore
     // "new booking request" here would be wrong and duplicate it.
     if (d.fromApplication === true) return null;
     const ownerName = d.ownerName || 'משתמש';
-    await writeNotification(admin.firestore(), {
+    await writeNotification(fb.db(), {
       userId: d.providerUid,
       title: 'בקשת הזמנה חדשה',
       body: `${ownerName} שלח/ה אליך בקשת הזמנה`,
@@ -106,7 +106,7 @@ exports.onBookingStatusChange = functions.firestore
     if (after.isMock === true) return null;
     if (before.status === after.status) return null; // only act on status moves
 
-    const db = admin.firestore();
+    const db = fb.db();
     const bookingId = context.params.bookingId;
     const ownerUid = after.ownerUid;
     const providerUid = after.providerUid;
@@ -358,7 +358,7 @@ exports.checkProviderAvailability = functions
     preferredTime: typeof data.preferredTime === 'string' ? data.preferredTime : null,
   };
 
-  const db = admin.firestore();
+  const db = fb.db();
   const snap = await db.collection('booking_requests')
     .where('providerUid', '==', providerUid)
     .get();
@@ -399,7 +399,7 @@ exports.expireStaleBookings = functions.pubsub
   .schedule('every 24 hours')
   .timeZone('Asia/Jerusalem')
   .onRun(async () => {
-    const db = admin.firestore();
+    const db = fb.db();
     // Dates are stored as the service day's local midnight. A 36h grace past
     // that instant guarantees the whole service day has elapsed regardless of
     // the server/client timezone offset, so nothing expires a day early.
@@ -457,7 +457,7 @@ exports.acceptServiceApplication = functions
   }
   await protections.consumeQuota(context.auth.uid, 'acceptServiceApplication');
 
-  const db = admin.firestore();
+  const db = fb.db();
   const requestRef = db.collection(`${requestType}_requests`).doc(requestId);
   const appsRef = requestRef.collection('applications');
   const appRef = appsRef.doc(providerUid);
@@ -525,7 +525,7 @@ exports.acceptServiceApplication = functions
     specialInstructions: req.specialInstructions || null,
     status: 'accepted',
     fromApplication: true,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: fb.FieldValue.serverTimestamp(),
   };
 
   // Other still-pending offers on this request → auto-refused.
@@ -596,7 +596,7 @@ exports.onReviewWrite = functions.firestore
     // Rating unchanged (e.g. a comment-only edit) — nothing to recompute.
     if (!isNew && oldRating === newRating) return null;
 
-    const db = admin.firestore();
+    const db = fb.db();
     const providerRef = db.collection('users').doc(providerId);
 
     const [sittingServicesQuery, walkServicesQuery] = await Promise.all([
@@ -686,7 +686,7 @@ exports.onMessageCreate = functions.firestore
     // never drive the in-app notification either — nothing to push.
     if (msg.type === 'context' || !msg.text) return null;
 
-    const db = admin.firestore();
+    const db = fb.db();
     const conversationId = context.params.conversationId;
     const convoSnap = await db.collection('conversations').doc(conversationId).get();
     const convo = convoSnap.data();
@@ -730,7 +730,7 @@ exports.onMessageCreate = functions.firestore
     const senderName = msg.senderName || 'משתמש';
     const body = msg.text.length > 80 ? `${msg.text.slice(0, 80)}…` : msg.text;
 
-    const response = await admin.messaging().sendEachForMulticast({
+    const response = await fb.messaging().sendEachForMulticast({
       tokens,
       notification: { title: senderName, body },
       // `otherName` is what NotificationShell/_navigateTo read to label the chat
@@ -750,7 +750,7 @@ exports.onMessageCreate = functions.firestore
       }
     });
     if (deadTokens.length > 0) {
-      const prune = { fcmTokens: admin.firestore.FieldValue.arrayRemove(...deadTokens) };
+      const prune = { fcmTokens: fb.FieldValue.arrayRemove(...deadTokens) };
       if (accountSnap.exists) await accountRef.update(prune);
       if (profileSnap.data()?.fcmTokens) await recipientRef.update(prune);
     }
@@ -776,10 +776,10 @@ exports.onCommentCreate = functions.firestore
   .document('posts/{postId}/comments/{commentId}')
   .onCreate(async (snap, context) => {
     const { postRef, commentRef, markerRef } = commentCounterRefs(context.params);
-    await admin.firestore().runTransaction(async (tx) => {
+    await fb.db().runTransaction(async (tx) => {
       const [marker, comment, post] = await tx.getAll(markerRef, commentRef, postRef);
       if (marker.exists || !comment.exists || !post.exists) return;
-      tx.set(markerRef, { countedAt: admin.firestore.FieldValue.serverTimestamp() });
+      tx.set(markerRef, { countedAt: fb.FieldValue.serverTimestamp() });
       tx.update(postRef, { commentCount: Math.max(0, post.data().commentCount || 0) + 1 });
     });
     // STORE-4: offensive comments are hidden and reported.
@@ -838,7 +838,7 @@ exports.onCommentDelete = functions.firestore
   .document('posts/{postId}/comments/{commentId}')
   .onDelete(async (snap, context) => {
     const { postRef, markerRef } = commentCounterRefs(context.params);
-    await admin.firestore().runTransaction(async (tx) => {
+    await fb.db().runTransaction(async (tx) => {
       const [marker, post] = await tx.getAll(markerRef, postRef);
       if (!marker.exists) return;
       tx.delete(markerRef);
@@ -852,7 +852,7 @@ exports.onCommentDelete = functions.firestore
   });
 
 function commentCounterRefs({ postId, commentId }) {
-  const postRef = admin.firestore().collection('posts').doc(postId);
+  const postRef = fb.db().collection('posts').doc(postId);
   return {
     postRef,
     commentRef: postRef.collection('comments').doc(commentId),
@@ -868,7 +868,7 @@ exports.onPostDelete = functions.firestore
   .document('posts/{postId}')
   .onDelete(async (snap, context) => {
     const postId = context.params.postId;
-    const db = admin.firestore();
+    const db = fb.db();
     const commentsRef = db.collection('posts').doc(postId).collection('comments');
 
     const batchSize = 100;
@@ -937,7 +937,7 @@ const MAX_GENERATIONS_PER_RUN = GEMINI_CANDIDATE_LIMIT;
 const MAX_EMBEDDINGS_PER_RUN = FETCH_LIMIT + 1;
 
 function _postRef(postId) {
-  return admin.firestore().collection('lost_found_posts').doc(postId);
+  return fb.db().collection('lost_found_posts').doc(postId);
 }
 
 function _leaseActive(d, now = Date.now()) {
@@ -950,10 +950,10 @@ function _leaseActive(d, now = Date.now()) {
 async function _startMatchingRun(postId, { clearMatches = false } = {}) {
   const ref = _postRef(postId);
   const runId = crypto.randomUUID();
-  return admin.firestore().runTransaction(async (tx) => {
+  return fb.db().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists || _leaseActive(snap.data())) return null;
-    const { FieldValue, Timestamp } = admin.firestore;
+    const { FieldValue, Timestamp } = fb;
     tx.update(ref, {
       matchingStatus: 'searching',
       matchingRunId: runId,
@@ -969,10 +969,10 @@ async function _startMatchingRun(postId, { clearMatches = false } = {}) {
 /** Writes a run's final status, only if this run still owns the post. */
 async function _finishMatchingRun(postId, runId, status, errorKind = null) {
   const ref = _postRef(postId);
-  return admin.firestore().runTransaction(async (tx) => {
+  return fb.db().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists || snap.data().matchingRunId !== runId) return false;
-    const { FieldValue } = admin.firestore;
+    const { FieldValue } = fb;
     tx.update(ref, {
       matchingStatus: status,
       matchingLeaseExpiresAt: FieldValue.delete(),
@@ -986,10 +986,10 @@ async function _finishMatchingRun(postId, runId, status, errorKind = null) {
 /** Sets a status when no run is in progress (limits, AI unavailable, no image). */
 async function _setIdleMatchingStatus(postId, status, errorKind = null) {
   const ref = _postRef(postId);
-  await admin.firestore().runTransaction(async (tx) => {
+  await fb.db().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists || _leaseActive(snap.data())) return;
-    const { FieldValue } = admin.firestore;
+    const { FieldValue } = fb;
     tx.update(ref, { matchingStatus: status, matchingError: errorKind || FieldValue.delete() });
   });
 }
@@ -1187,7 +1187,7 @@ exports.compareLostFoundPair = functions
  * "AI unavailable" instead of a misleading "no matches".
  */
 async function _runMatchingPipeline(postId, post, geminiKey, runId) {
-  const db = admin.firestore();
+  const db = fb.db();
   const run = { deadline: Date.now() + MATCHING_DEADLINE_MS, embeddings: 0, generations: 0, images: new Map() };
 
   const own = await _fetchImage(post.imageUrl, run);
@@ -1222,7 +1222,7 @@ async function _fetchCandidates(db, post) {
     .where('type', '==', oppositeType)
     .where('species', '==', post.species)
     .where('status', '==', 'active')
-    .where('createdAt', '>=', admin.firestore.Timestamp.fromDate(cutoff))
+    .where('createdAt', '>=', fb.Timestamp.fromDate(cutoff))
     .orderBy('createdAt', 'desc')
     .limit(FETCH_LIMIT)
     .get();
@@ -1597,7 +1597,7 @@ exports.triageReport = functions
   await protections.checkAppCheck(context, 'triageReport');
 
   // Admin-only — mirrors the moderation queue's own access control.
-  const callerSnap = await admin.firestore()
+  const callerSnap = await fb.db()
     .collection('users').doc(context.auth.uid).get();
   if (callerSnap.data()?.role !== 'admin' || trust.restrictionState(callerSnap.data()).restricted) {
     throw new functions.https.HttpsError(
@@ -1718,7 +1718,7 @@ exports.setUserRole = functions
     );
   }
 
-  const db = admin.firestore();
+  const db = fb.db();
   const callerRef = db.collection('users').doc(context.auth.uid);
   const targetRef = db.collection('users').doc(targetUid);
 
@@ -1789,7 +1789,7 @@ exports.setUserRole = functions
     targetName: targetSnap.data()?.name || null,
     previousRole,
     newRole,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: fb.FieldValue.serverTimestamp(),
   });
 
   return { success: true, unchanged: false };
@@ -1822,7 +1822,7 @@ exports.seedMockAdmins = functions
 
   // Admin-only, like the seeding UI that calls it. Without this, any signed-in
   // user could write role:'admin' docs with arbitrary content.
-  const db = admin.firestore();
+  const db = fb.db();
   const callerSnap = await db.collection('users').doc(context.auth.uid).get();
   if (callerSnap.data()?.role !== 'admin' || trust.restrictionState(callerSnap.data()).restricted) {
     throw new functions.https.HttpsError(
@@ -1856,7 +1856,7 @@ exports.seedMockAdmins = functions
       userType: 'admin',
       isVerified: true,
       isMock: true,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: fb.FieldValue.serverTimestamp(),
     });
   });
   await batch.commit();
@@ -1954,7 +1954,7 @@ exports.getVerificationImage = functions
   .https.onCall(async (data, context) => {
     if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Sign in required.');
     await protections.checkAppCheck(context, 'getVerificationImage');
-    const db = admin.firestore();
+    const db = fb.db();
     // Phase D: an admin account that is itself restricted can't view them either.
     await trust.requireAdmin(context.auth.uid).catch(() => {
       throw new functions.https.HttpsError('permission-denied', 'Only an admin can view verification documents.');
@@ -1972,7 +1972,7 @@ exports.getVerificationImage = functions
       throw new functions.https.HttpsError('not-found', 'Documents were deleted.', { reason: 'documents_purged' });
     }
     const path = accounts.verificationImagePath(request, kind);
-    const file = path && admin.storage().bucket().file(path);
+    const file = path && fb.storage().bucket().file(path);
     const [exists] = file ? await file.exists() : [false];
     if (!exists) throw new functions.https.HttpsError('not-found', 'Image not found.', { reason: 'image_missing' });
     const [meta] = await file.getMetadata();
@@ -1986,7 +1986,7 @@ exports.getVerificationImage = functions
       targetUid: request.userId,
       requestId,
       kind,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: fb.FieldValue.serverTimestamp(),
     });
     return { contentType: meta.contentType || 'image/jpeg', data: bytes.toString('base64') };
   });
@@ -2002,7 +2002,7 @@ exports.onVerificationUpload = functions
     if (!accounts.isVerificationImagePath(object.name)) return null;
     if (!(object.metadata && object.metadata.firebaseStorageDownloadTokens)) return null;
     try {
-      await accounts.rewriteWithoutDownloadTokens(admin.storage().bucket(object.bucket).file(object.name));
+      await accounts.rewriteWithoutDownloadTokens(fb.storage().bucket(object.bucket).file(object.name));
     } catch (err) {
       // A newer upload replaced it; that upload's own trigger handles it.
       if (err.code !== 'changed_during_rewrite') throw err;
@@ -2020,7 +2020,7 @@ exports.purgeVerificationDocuments = functions
   .pubsub.schedule('every 24 hours')
   .timeZone('Asia/Jerusalem')
   .onRun(async () => {
-    const flag = await admin.firestore().doc('system/privacy').get();
+    const flag = await fb.db().doc('system/privacy').get();
     if (!(flag.exists && flag.data().verificationPurgeEnabled === true)) {
       console.log('[purgeVerificationDocuments] disabled (system/privacy.verificationPurgeEnabled != true)');
       return null;
@@ -2151,7 +2151,7 @@ exports.submitProviderVerification = functions
       throw new functions.https.HttpsError('failed-precondition', 'This account is being deleted.', { reason: 'account_deleting' });
     }
 
-    const db = admin.firestore();
+    const db = fb.db();
     const pending = db.collection('verification_requests').where('userId', '==', uid).where('status', '==', 'pending');
     if (!(await pending.limit(1).get()).empty) {
       throw new functions.https.HttpsError('failed-precondition', 'A request is already waiting for review.', { reason: 'already_pending' });
@@ -2161,7 +2161,7 @@ exports.submitProviderVerification = functions
     const id = await normalizeVerificationUpload(idRaw, 'idImage');
     const selfie = await normalizeVerificationUpload(selfieRaw, 'selfieImage');
 
-    const bucket = admin.storage().bucket();
+    const bucket = fb.storage().bucket();
     const idPath = `id_photos/${uid}`;
     const selfiePath = `selfie_photos/${uid}`;
     const save = (path, img) => bucket.file(path).save(img.buf, {
@@ -2187,7 +2187,7 @@ exports.submitProviderVerification = functions
         idPhotoPath: idPath,
         selfiePath,
         documents: [idPath, selfiePath],
-        requestedAt: admin.firestore.FieldValue.serverTimestamp(),
+        requestedAt: fb.FieldValue.serverTimestamp(),
       });
     });
     return { requestId: reqRef.id };
@@ -2200,7 +2200,7 @@ exports.submitProviderVerification = functions
  */
 /** Who wrote the reported content (uid), or null when it can't be found. */
 async function reportedAuthor(r) {
-  const db = admin.firestore();
+  const db = fb.db();
   const id = typeof r.targetId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(r.targetId) ? r.targetId : null;
   const parent = typeof r.parentId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(r.parentId) ? r.parentId : null;
   if (!id) return null;
@@ -2228,7 +2228,7 @@ exports.onReportCreate = functions.firestore
     if (author && author === r.reporterId) {
       await snap.ref.update({
         status: 'dismissed', selfReport: true, resolvedBy: 'system',
-        resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+        resolvedAt: fb.FieldValue.serverTimestamp(),
       });
       return null;
     }
@@ -2240,7 +2240,7 @@ exports.onReportCreate = functions.firestore
       if (err.code !== 'resource-exhausted') throw err;
       await snap.ref.update({
         status: 'dismissed', rateLimited: true, resolvedBy: 'system',
-        resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+        resolvedAt: fb.FieldValue.serverTimestamp(),
       });
     }
     return null;

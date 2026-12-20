@@ -21,7 +21,7 @@ const myFunctions = require('../index.js');
 const protections = require('../protections.js');
 const images = require('../images.js');
 const gemini = require('../gemini.js');
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 const sharp = require('sharp');
 const zlib = require('zlib');
 
@@ -97,8 +97,8 @@ const count = (kind) => calls.filter((c) => c.url.includes(kind)).length;
 const ctx = (uid) => ({ auth: { uid }, app: { appId: 'test-app' } });
 
 // ── helpers ─────────────────────────────────────────────────────────────────
-const db = () => admin.firestore();
-const now = () => admin.firestore.Timestamp.now();
+const db = () => fb.db();
+const now = () => fb.Timestamp.now();
 const post = (reporterUid, type, image, extra = {}) => ({
   reporterUid, type, species: 'dog', status: 'active', imageUrl: image, createdAt: now(),
   matchingStatus: 'pending', matches: [], ...extra,
@@ -374,7 +374,7 @@ async function main() {
 
   // ── 6. Interrupted runs, stale workers, recovery ──────────────────────────
   await resetAi();
-  const ts = (ms) => admin.firestore.Timestamp.fromMillis(ms);
+  const ts = (ms) => fb.Timestamp.fromMillis(ms);
   await P('lease1', 'kai', { matchingStatus: 'searching', matchingRunId: 'old', matchingLeaseExpiresAt: ts(Date.now() + 5 * 60_000) });
   await expectError('re-run while a run holds an active lease is refused (no duplicate run)',
     () => rerun({ postId: 'lease1' }, ctx('kai')), 'failed-precondition', 'matching_in_progress');
@@ -417,7 +417,7 @@ async function main() {
 
   // ── 7. Configuration read failures fail safely ────────────────────────────
   await resetAi();
-  const Firestore = admin.firestore.Firestore;
+  const { Firestore } = require('firebase-admin/firestore');
   const realCollection = Firestore.prototype.collection;
   const breakSystem = () => { Firestore.prototype.collection = function (name) {
     if (name === 'system') throw new Error('UNAVAILABLE: simulated outage'); return realCollection.call(this, name); }; };

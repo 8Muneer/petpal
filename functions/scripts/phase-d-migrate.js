@@ -43,7 +43,7 @@
 //  Output is aggregate counts only — no uids, names or emails.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 const { installWriteGuard } = require('./phase-c-migrate');
 const trust = require('../trust');
 
@@ -68,7 +68,7 @@ function parseArgs(argv) {
 
 /** Makes every Auth write throw for the duration of a dry run. */
 function installAuthWriteGuard() {
-  const auth = admin.auth();
+  const auth = fb.auth();
   const names = ['setCustomUserClaims', 'updateUser', 'revokeRefreshTokens', 'deleteUser', 'deleteUsers',
     'createUser', 'importUsers'];
   const restores = [];
@@ -102,7 +102,7 @@ async function authUsers(uids, report) {
   const out = new Map(uids.map((u) => [u, null]));
   for (let i = 0; i < uids.length; i += 100) {
     const chunk = uids.slice(i, i + 100);
-    const res = await admin.auth().getUsers(chunk.map((uid) => ({ uid })));
+    const res = await fb.auth().getUsers(chunk.map((uid) => ({ uid })));
     report.ops.authLookups++;
     for (const u of res.users) out.set(u.uid, u);
   }
@@ -128,7 +128,7 @@ async function migrateUsers(db, args, report, now) {
   const profiles = new Map();
   let cursor = null;
   for (;;) {
-    let q = db.collection('users').orderBy(admin.firestore.FieldPath.documentId()).limit(300);
+    let q = db.collection('users').orderBy(fb.FieldPath.documentId()).limit(300);
     if (cursor) q = q.startAfter(cursor);
     const snap = await q.get();
     report.ops.firestoreReads += Math.max(snap.size, 1);
@@ -191,7 +191,7 @@ async function migrateUsers(db, args, report, now) {
                   tx.update(doc.ref, {
                     suspendedUntil: isTimestamp(fresh.suspendedUntil) ? fresh.suspendedUntil : null,
                     restriction: { kind: s.kind, reasonCode: 'other', note: 'pre-Phase-D deactivation',
-                      at: admin.firestore.Timestamp.fromMillis(now), by: 'migration' },
+                      at: fb.Timestamp.fromMillis(now), by: 'migration' },
                   });
                 });
               }
@@ -298,8 +298,8 @@ async function auditProviderActivity(db, args, report, profiles, now) {
 
 async function run(argv = process.argv.slice(2), { now = Date.now() } = {}) {
   const args = parseArgs(argv);
-  if (!admin.apps.length) admin.initializeApp({ projectId: args.project });
-  const db = admin.firestore();
+  fb.initApp({ projectId: args.project });
+  const db = fb.db();
   const report = {
     mode: args.apply ? 'APPLY' : 'DRY RUN', project: args.project,
     emailExemptionCutoff: new Date(args.createdBefore === null ? now : args.createdBefore).toISOString(),
@@ -327,7 +327,7 @@ async function run(argv = process.argv.slice(2), { now = Date.now() } = {}) {
     errors: 0, errorCodes: {},
   };
   // Storage isn't touched; the guard needs a bucket object only to patch prototypes.
-  const restoreDb = args.apply ? () => {} : installWriteGuard(db, admin.storage().bucket(`${args.project}.firebasestorage.app`));
+  const restoreDb = args.apply ? () => {} : installWriteGuard(db, fb.storage().bucket(`${args.project}.firebasestorage.app`));
   const restoreAuth = args.apply ? () => {} : installAuthWriteGuard();
   try {
     const profiles = await migrateUsers(db, args, report, now);

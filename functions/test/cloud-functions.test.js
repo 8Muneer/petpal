@@ -14,7 +14,7 @@ require('./_emulator-guard.cjs').assertEmulatorOnly();
 
 const test = require('firebase-functions-test')({ projectId: 'demo-petpal' });
 const myFunctions = require('../index.js');
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 
 let pass = 0;
 let fail = 0;
@@ -32,11 +32,11 @@ function report(name, ok, extra) {
 }
 
 async function main() {
-  const db = admin.firestore();
+  const db = fb.db();
   const wrapped = test.wrap(myFunctions.setUserRole);
 
   for (const uid of ['admin1', 'admin2', 'target', 'rando']) {
-    await admin.auth().createUser({ uid });
+    await fb.auth().createUser({ uid });
   }
   await db.collection('users').doc('admin1').set({ role: 'admin', name: 'Admin One' });
   await db.collection('users').doc('admin2').set({ role: 'admin', name: 'Admin Two' });
@@ -73,7 +73,7 @@ async function main() {
   const targetDoc = await db.collection('users').doc('target').get();
   report('target Firestore role is now admin', targetDoc.data().role === 'admin');
 
-  const targetAuthUser = await admin.auth().getUser('target');
+  const targetAuthUser = await fb.auth().getUser('target');
   report('target custom claim role is now admin', targetAuthUser.customClaims?.role === 'admin');
 
   const auditSnap = await db.collection('admin_audit')
@@ -98,7 +98,7 @@ async function main() {
   const demote = await wrapped({ targetUid: 'target', newRole: 'petOwner' }, { auth: { uid: 'admin1' } });
   report('demoting an admin while others remain succeeds', demote.success === true);
 
-  const targetAuthAfterDemote = await admin.auth().getUser('target');
+  const targetAuthAfterDemote = await fb.auth().getUser('target');
   report('demotion updates the custom claim away from admin',
     targetAuthAfterDemote.customClaims?.role === 'petOwner');
 
@@ -143,7 +143,7 @@ async function main() {
   // transaction both see "2 admins", both succeed, and nobody is left.
 
   for (const uid of ['raceA', 'raceB']) {
-    await admin.auth().createUser({ uid });
+    await fb.auth().createUser({ uid });
     await db.collection('users').doc(uid).set({ role: 'admin', name: uid });
   }
   // Only raceA and raceB are real admins now (admin1 is demoted to petOwner

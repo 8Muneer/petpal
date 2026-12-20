@@ -16,7 +16,7 @@ require('./_emulator-guard.cjs').assertEmulatorOnly();
 const test = require('firebase-functions-test')({ projectId: 'demo-petpal', storageBucket: 'demo-petpal.firebasestorage.app' });
 const myFunctions = require('../index.js');
 const protections = require('../protections.js');
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 const sharp = require('sharp');
 
 // A real JPEG: every image is decoded and normalized before it reaches Gemini.
@@ -69,18 +69,18 @@ const ctx = (uid, app = true) => ({ auth: { uid }, ...(app ? { app: { appId: 'te
 
 async function usage(uid, op) {
   const day = new Date().toISOString().slice(0, 10);
-  const snap = await admin.firestore().collection('usage_limits').doc(`${uid}__${day}`).get();
+  const snap = await fb.db().collection('usage_limits').doc(`${uid}__${day}`).get();
   return snap.data()?.ops?.[op]?.count || 0;
 }
 async function setMode(mode) {
-  await admin.firestore().collection('system').doc('security').set({ appCheckMode: mode });
+  await fb.db().collection('system').doc('security').set({ appCheckMode: mode });
   protections._resetConfigCache();
 }
 
 async function main() {
   JPEG = await sharp({ create: { width: 640, height: 480, channels: 3, background: { r: 200, g: 150, b: 100 } } })
     .jpeg().toBuffer();
-  const db = admin.firestore();
+  const db = fb.db();
   process.env.GEMINI_API_KEY = 'test-secret-key';
   const compare = test.wrap(myFunctions.compareLostFoundPair);
   const rerun = test.wrap(myFunctions.rerunLostFoundMatching);
@@ -88,7 +88,7 @@ async function main() {
   const availability = test.wrap(myFunctions.checkProviderAvailability);
   const autoMatch = test.wrap(myFunctions.onLostFoundCreate);
 
-  const now = admin.firestore.Timestamp.now();
+  const now = fb.Timestamp.now();
   const post = (reporterUid, type, image, extra = {}) => ({
     reporterUid, type, species: 'dog', status: 'active', imageUrl: image, createdAt: now, ...extra,
   });

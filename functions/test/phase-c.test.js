@@ -16,7 +16,7 @@ const test = require('firebase-functions-test')({ projectId: 'demo-petpal', stor
 const myFunctions = require('../index.js');
 const accounts = require('../accounts.js');
 const migrate = require('../scripts/phase-c-migrate.js');
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 
 let pass = 0;
 let fail = 0;
@@ -35,8 +35,8 @@ async function expectError(name, fn, code, reason) {
   }
 }
 
-const db = () => admin.firestore();
-const bucket = () => admin.storage().bucket(BUCKET);
+const db = () => fb.db();
+const bucket = () => fb.storage().bucket(BUCKET);
 const nowSec = () => Math.floor(Date.now() / 1000);
 const freshCtx = (uid) => ({ auth: { uid, token: { auth_time: nowSec() - 30 } }, app: { appId: 'test' } });
 const staleCtx = (uid) => ({ auth: { uid, token: { auth_time: nowSec() - 3600 } }, app: { appId: 'test' } });
@@ -48,7 +48,7 @@ const put = (path) => bucket().file(path).save(Buffer.from([0xff, 0xd8, 0xff]),
 
 /** A user with something in every place an account touches. */
 async function seedFullUser(uid, other) {
-  await admin.auth().createUser({ uid, email: `${uid}@example.test`, password: 'secret123' });
+  await fb.auth().createUser({ uid, email: `${uid}@example.test`, password: 'secret123' });
   const d = db();
   await d.doc(`users/${uid}`).set({ uid, name: `Name ${uid}`, role: 'serviceProvider' });
   await d.doc(`users/${uid}/private/account`).set({ email: `${uid}@example.test`, phone: '050-0000000', fcmTokens: ['tokA'] });
@@ -98,7 +98,7 @@ async function main() {
 
   // ── Authorization & re-authentication ─────────────────────────────────────
   await expectError('deleteAccount: signed-out caller is rejected', () => del({}, {}), 'unauthenticated');
-  await admin.auth().createUser({ uid: 'stale1' });
+  await fb.auth().createUser({ uid: 'stale1' });
   await d.doc('users/stale1').set({ name: 'S', role: 'petOwner' });
   await expectError('deleteAccount: a sign-in older than 5 minutes is refused (reauth_required)',
     () => del({}, staleCtx('stale1')), 'failed-precondition', 'reauth_required');
@@ -106,7 +106,7 @@ async function main() {
   await expectError('deleteAccount: a token without auth_time is refused',
     () => del({}, { auth: { uid: 'stale1', token: {} }, app: { appId: 't' } }), 'failed-precondition', 'reauth_required');
 
-  await admin.auth().createUser({ uid: 'zed' });
+  await fb.auth().createUser({ uid: 'zed' });
   await d.doc('users/zed').set({ name: 'Z', role: 'petOwner' });
   await d.doc('users/victim').set({ name: 'V', role: 'petOwner' });
   await del({ uid: 'victim', targetUid: 'victim', userId: 'victim' }, freshCtx('zed'));
@@ -119,7 +119,7 @@ async function main() {
   const res = await del({}, freshCtx('alice'));
   report('deleteAccount succeeds with a recent sign-in', res.success === true);
   let authGone = false;
-  try { await admin.auth().getUser('alice'); } catch (e) { authGone = e.code === 'auth/user-not-found'; }
+  try { await fb.auth().getUser('alice'); } catch (e) { authGone = e.code === 'auth/user-not-found'; }
   report('the Firebase Auth account is deleted', authGone);
   for (const p of ['users/alice', 'users/alice/private/account', 'users/alice/pets/p1', 'posts/alice_post',
     'posts/alice_post/comments/c1', 'posts/bob_post/comments/c9', 'lost_found_posts/alice_lf', 'walk_requests/alice_wr',
@@ -176,7 +176,7 @@ async function main() {
     'internal', 'deletion_incomplete');
   Object.getPrototypeOf(bucket()).deleteFiles = realDeleteFiles;
   let stillSignedIn = false;
-  try { await admin.auth().getUser('carol'); stillSignedIn = true; } catch (_) { /* gone */ }
+  try { await fb.auth().getUser('carol'); stillSignedIn = true; } catch (_) { /* gone */ }
   report('…the Auth account still exists, so the user can retry', stillSignedIn);
   report('…the job is marked failed', (await d.doc('account_deletions/carol').get()).data().status === 'failed');
   await del({}, freshCtx('carol'));
@@ -184,7 +184,7 @@ async function main() {
     (await d.doc('account_deletions/carol').get()).data().status === 'completed');
 
   // ── Last real administrator ───────────────────────────────────────────────
-  for (const u of ['adm1', 'adm2']) await admin.auth().createUser({ uid: u });
+  for (const u of ['adm1', 'adm2']) await fb.auth().createUser({ uid: u });
   await d.doc('users/adm1').set({ role: 'admin', name: 'A1' });
   await d.doc('users/seed_admin_0').set({ role: 'admin', isMock: true });
   await expectError('the only real admin cannot delete their account (mock admins don\'t count)',
@@ -202,13 +202,13 @@ async function main() {
   // Start from exactly two real admins.
   for (const id of await realAdmins()) await d.doc(`users/${id}`).update({ role: 'petOwner' });
   for (const u of ['adm3', 'adm4']) {
-    await admin.auth().createUser({ uid: u });
+    await fb.auth().createUser({ uid: u });
     await d.doc(`users/${u}`).set({ role: 'admin', name: u });
   }
   await d.doc('users/adm3').update({ accountDeletion: 'pending' });
   await expectError('setUserRole: an admin whose deletion is pending doesn\'t count — the other can\'t be demoted',
     () => setRole({ targetUid: 'adm4', newRole: 'petOwner' }, freshCtx('adm3')), 'failed-precondition');
-  await d.doc('users/adm3').update({ accountDeletion: admin.firestore.FieldValue.delete() });
+  await d.doc('users/adm3').update({ accountDeletion: fb.FieldValue.delete() });
 
   const raced = await Promise.allSettled([
     del({}, freshCtx('adm3')),
@@ -229,7 +229,7 @@ async function main() {
   // A failed deletion hands the admin role back (accountDeletion: 'failed').
   for (const id of await realAdmins()) await d.doc(`users/${id}`).update({ role: 'petOwner' });
   for (const u of ['adm5', 'adm6']) {
-    await admin.auth().createUser({ uid: u });
+    await fb.auth().createUser({ uid: u });
     await d.doc(`users/${u}`).set({ role: 'admin', name: u });
   }
   const realDF = Object.getPrototypeOf(bucket()).deleteFiles;
@@ -243,20 +243,20 @@ async function main() {
     !(await exists('users/adm6')) && (await realAdmins()).includes('adm5'));
 
   // ── Concurrent requests for the same account ─────────────────────────────
-  await admin.auth().createUser({ uid: 'ivy' });
+  await fb.auth().createUser({ uid: 'ivy' });
   await d.doc('users/ivy').set({ name: 'Ivy', role: 'petOwner' });
   await d.doc('account_deletions/ivy').set({ status: 'in_progress',
-    lastAttemptAt: admin.firestore.Timestamp.fromMillis(Date.now() - 60_000) });
+    lastAttemptAt: fb.Timestamp.fromMillis(Date.now() - 60_000) });
   await expectError('a second request while a deletion is running is refused (deletion_in_progress)',
     () => del({}, freshCtx('ivy')), 'failed-precondition', 'deletion_in_progress');
   report('…and nothing was deleted by it', await exists('users/ivy'));
   await d.doc('account_deletions/ivy').update({
-    lastAttemptAt: admin.firestore.Timestamp.fromMillis(Date.now() - 20 * 60_000) });
+    lastAttemptAt: fb.Timestamp.fromMillis(Date.now() - 20 * 60_000) });
   await del({}, freshCtx('ivy'));
   report('a run that died without finishing (lease expired) can be resumed', !(await exists('users/ivy')));
 
   // ── Post-deletion sweep (stale ID tokens) ─────────────────────────────────
-  await admin.auth().createUser({ uid: 'hank' });
+  await fb.auth().createUser({ uid: 'hank' });
   await d.doc('users/hank').set({ name: 'Hank', role: 'petOwner' });
   const hankDeletedAt = Date.now();
   await accounts.deleteAccountForUser('hank', hankDeletedAt);
@@ -275,10 +275,10 @@ async function main() {
 
   // ── SEC-1: push tokens come from the private account doc ──────────────────
   const sent = [];
-  Object.defineProperty(admin, 'messaging', { configurable: true, value: () => ({
+  fb.overrideForTests('messaging', () => ({
     sendEachForMulticast: async ({ tokens }) => { sent.push(...tokens);
       return { responses: tokens.map((t) => (t === 'deadTok' ? { error: { code: 'messaging/registration-token-not-registered' } } : {})) }; },
-  }) });
+  }));
   await d.doc('users/dan').set({ name: 'Dan', fcmTokens: ['legacyTok'] });
   await d.doc('users/dan/private/account').set({ fcmTokens: ['privTok', 'deadTok'] });
   await d.doc('conversations/dan_eve').set({ participants: ['dan', 'eve'] });
@@ -299,7 +299,7 @@ async function main() {
     (await d.doc('users/seed_admin_0/private/account').get()).data().phone === '050');
 
   // ── PRIV-2: verification document retention ──────────────────────────────
-  const ts = (ms) => admin.firestore.Timestamp.fromMillis(ms);
+  const ts = (ms) => fb.Timestamp.fromMillis(ms);
   const day = 86_400_000;
   const old = Date.now() - (accounts.VERIFICATION_RETENTION_DAYS + 2) * day;
   await put('id_photos/v1'); await put('selfie_photos/v1');

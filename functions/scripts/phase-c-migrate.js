@@ -28,7 +28,7 @@
 //  FIRESTORE_EMULATOR_HOST / FIREBASE_STORAGE_EMULATOR_HOST are set.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 const { rewriteWithoutDownloadTokens } = require('../accounts');
 
 const PRIVATE_FIELDS = ['email', 'phone', 'location', 'fcmTokens'];
@@ -90,11 +90,11 @@ function installWriteGuard(db, bucket) {
 }
 
 async function migrateUsers(db, apply, report) {
-  const { FieldValue } = admin.firestore;
+  const { FieldValue } = fb;
   const u = report.users;
   let cursor = null;
   for (;;) {
-    let q = db.collection('users').orderBy(admin.firestore.FieldPath.documentId()).limit(300);
+    let q = db.collection('users').orderBy(fb.FieldPath.documentId()).limit(300);
     if (cursor) q = q.startAfter(cursor);
     const snap = await q.get();
     report.ops.firestoreReads += Math.max(snap.size, 1);
@@ -187,7 +187,7 @@ async function fileExists(bucket, path, report) {
 const tsMillis = (t) => (t && t.toMillis ? t.toMillis() : null);
 
 async function migrateVerificationRequests(db, bucket, apply, report, now) {
-  const { FieldValue } = admin.firestore;
+  const { FieldValue } = fb;
   const v = report.verification;
   const bucketName = bucket.name;
   const snap = await db.collection('verification_requests').get();
@@ -279,9 +279,9 @@ async function revokeDownloadTokens(db, bucket, apply, report) {
 
 async function run(argv = process.argv.slice(2), { now = Date.now() } = {}) {
   const args = parseArgs(argv);
-  if (!admin.apps.length) admin.initializeApp({ projectId: args.project, storageBucket: args.bucket });
-  const db = admin.firestore();
-  const bucket = admin.storage().bucket(args.bucket);
+  fb.initApp({ projectId: args.project, storageBucket: args.bucket });
+  const db = fb.db();
+  const bucket = fb.storage().bucket(args.bucket);
   const report = {
     mode: args.apply ? 'APPLY' : 'DRY RUN', project: args.project,
     users: {

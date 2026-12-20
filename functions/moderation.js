@@ -22,7 +22,7 @@
 //  admin review remain the main safety net.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const admin = require('firebase-admin');
+const fb = require('./firebase');
 
 // Kept in sync with lib/core/moderation/content_filter.dart (test/phase_d_trust_test.dart checks it).
 const BASE_TERMS = [
@@ -143,7 +143,7 @@ async function activeTerms() {
   if (cached && Date.now() - cachedAt < 60_000) return cached;
   let extra = [];
   try {
-    const d = (await admin.firestore().collection('system').doc('moderation').get()).data() || {};
+    const d = (await fb.db().collection('system').doc('moderation').get()).data() || {};
     if (Array.isArray(d.blockedTerms)) extra = d.blockedTerms.filter((t) => typeof t === 'string' && t.trim()).slice(0, 500);
   } catch (e) {
     console.error('[moderation] could not read system/moderation:', e.code || e.message);
@@ -183,7 +183,7 @@ function textOf(type, data) {
 async function screenNewContent({ ref, text, type, targetId, parentId, authorUid }) {
   const hits = findBlockedTerms(text, await activeTerms());
   if (hits.length === 0) return hits;
-  const db = admin.firestore();
+  const db = fb.db();
   const holdRef = db.collection('moderation_holds').doc(`${type}_${targetId}`);
   try {
     await db.runTransaction(async (tx) => {
@@ -202,13 +202,13 @@ async function screenNewContent({ ref, text, type, targetId, parentId, authorUid
       tx.set(holdRef, {
         type, targetId, parentId: parentId || null, authorUid: authorUid || null,
         path: ref.path, original, termCount: hits.length,
-        createdAt: hold.exists ? hold.data().createdAt : admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: hold.exists ? hold.data().createdAt : fb.FieldValue.serverTimestamp(),
+        updatedAt: fb.FieldValue.serverTimestamp(),
       });
       tx.update(ref, {
         ...redacted,
         hidden: true,
-        moderation: { autoFlagged: true, termCount: hits.length, at: admin.firestore.FieldValue.serverTimestamp() },
+        moderation: { autoFlagged: true, termCount: hits.length, at: fb.FieldValue.serverTimestamp() },
       });
     });
   } catch (e) {
@@ -223,7 +223,7 @@ async function screenNewContent({ ref, text, type, targetId, parentId, authorUid
     reason: 'סינון אוטומטי: נמצאו ביטויים פוגעניים',
     status: 'open',
     source: 'auto_filter',
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: fb.FieldValue.serverTimestamp(),
   }).catch((e) => {
     if (e.code !== 6 && e.code !== 'already-exists') console.error('[moderation] auto-report failed:', e.code || e.message);
   });
@@ -237,7 +237,7 @@ async function screenNewContent({ ref, text, type, targetId, parentId, authorUid
  * screen this write again (later edits by the author are screened as usual).
  */
 async function restoreHeldContent({ actorUid, type, targetId }) {
-  const db = admin.firestore();
+  const db = fb.db();
   const holdRef = db.collection('moderation_holds').doc(`${type}_${targetId}`);
   const reportRef = db.collection('reports').doc(`auto_${type}_${targetId}`);
   const result = await db.runTransaction(async (tx) => {
@@ -250,11 +250,11 @@ async function restoreHeldContent({ actorUid, type, targetId }) {
       tx.update(ref, {
         ...h.original,
         hidden: false,
-        moderation: { restored: true, restoredBy: actorUid, restoredAt: admin.firestore.FieldValue.serverTimestamp() },
+        moderation: { restored: true, restoredBy: actorUid, restoredAt: fb.FieldValue.serverTimestamp() },
       });
     }
     if (report.exists && report.data().status === 'open') {
-      tx.update(reportRef, { status: 'dismissed', resolvedBy: actorUid, resolvedAt: admin.firestore.FieldValue.serverTimestamp() });
+      tx.update(reportRef, { status: 'dismissed', resolvedBy: actorUid, resolvedAt: fb.FieldValue.serverTimestamp() });
     }
     tx.delete(holdRef);
     return { restored: doc.exists, reason: doc.exists ? null : 'content_deleted', authorUid: h.authorUid || null };
@@ -262,7 +262,7 @@ async function restoreHeldContent({ actorUid, type, targetId }) {
   await db.collection('admin_audit').add({
     action: 'restore_moderated_content', actorUid, targetUid: result.authorUid || null,
     contentType: type, targetId, restored: result.restored,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: fb.FieldValue.serverTimestamp(),
   });
   return { restored: result.restored, reason: result.reason };
 }

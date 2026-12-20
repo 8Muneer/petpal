@@ -30,7 +30,7 @@ if (!process.env.GEMINI_KEY) {
 
 const test = require('firebase-functions-test')({ projectId: 'petpal-platform' });
 const myFunctions = require('../index.js');
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 
 let pass = 0;
 let fail = 0;
@@ -55,11 +55,11 @@ const basePost = {
   status: 'active',
   matchingStatus: 'pending',
   matches: [],
-  createdAt: admin.firestore.Timestamp.now(),
+  createdAt: fb.Timestamp.now(),
 };
 
 async function main() {
-  const db = admin.firestore();
+  const db = fb.db();
   const col = db.collection('lost_found_posts');
   const wrapped = test.wrap(myFunctions.onLostFoundCreate);
 

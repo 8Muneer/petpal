@@ -33,7 +33,7 @@ const fns = require('../index.js');
 const trust = require('../trust.js');
 const moderation = require('../moderation.js');
 const migrate = require('../scripts/phase-d-migrate.js');
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 const sharp = require('sharp');
 
 let pass = 0;
@@ -53,19 +53,19 @@ async function expectError(name, fn, code, reason) {
   }
 }
 
-const db = () => admin.firestore();
-const bucket = () => admin.storage().bucket(BUCKET);
+const db = () => fb.db();
+const bucket = () => fb.storage().bucket(BUCKET);
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 const ctx = (uid) => ({ auth: { uid, token: { email_verified: true } }, app: { appId: 'test' } });
 const data = async (path) => (await db().doc(path).get()).data();
 const exists = async (path) => (await db().doc(path).get()).exists;
-const claimsOf = async (uid) => (await admin.auth().getUser(uid)).customClaims || {};
+const claimsOf = async (uid) => (await fb.auth().getUser(uid)).customClaims || {};
 const snapOf = (path) => db().doc(path).get();
 const notesFor = async (uid) => (await db().collection('notifications').where('userId', '==', uid).get()).docs.map((d) => d.data());
 const auditsFor = async (action, targetUid) => (await db().collection('admin_audit')
   .where('action', '==', action).where('targetUid', '==', targetUid).get()).docs.map((d) => d.data());
-const ts = (ms) => admin.firestore.Timestamp.fromMillis(ms);
+const ts = (ms) => fb.Timestamp.fromMillis(ms);
 const changeOf = async (path, before) => ({
   before: before ? { exists: true, data: () => before } : { exists: false, data: () => undefined },
   after: await snapOf(path),
@@ -73,7 +73,7 @@ const changeOf = async (path, before) => ({
 
 async function mkUser(uid, profile, { auth = true, emailVerified = false } = {}) {
   if (auth) {
-    await admin.auth().createUser({ uid, email: `${uid}@example.test`, password: 'secret123', emailVerified }).catch((e) => {
+    await fb.auth().createUser({ uid, email: `${uid}@example.test`, password: 'secret123', emailVerified }).catch((e) => {
       if (e.code !== 'auth/uid-already-exists') throw e;
     });
   }
@@ -205,7 +205,7 @@ async function main() {
   // As if the provider's accept had committed just after the withdrawal ran:
   await d.doc('booking_requests/raced').set({ ownerUid: 'owRace', providerUid: 'pvRace', status: 'accepted', requestedDate: ts(Date.now() + 2 * DAY) });
   await d.doc('walk_services/racedListing').set({ providerUid: 'pvRace', isActive: true });
-  await admin.auth().setCustomUserClaims('pvRace', {}); // and the claim lost in a race
+  await fb.auth().setCustomUserClaims('pvRace', {}); // and the claim lost in a race
   const rec = await trust.reconcileRestrictedAccounts();
   report('R3b reconciliation: the raced booking is cancelled, the listing hidden, the claim restored',
     (await data('booking_requests/raced')).status === 'cancelled' && (await data('walk_services/racedListing')).deactivatedBySystem === true &&
@@ -284,12 +284,8 @@ async function main() {
 
   // ═══ R6: block races and late notification copies ════════════════════════
   const sent = [];
-  // admin.messaging is a getter: replace it with a recording stub (no network).
-  const ownDesc = Object.getOwnPropertyDescriptor(admin, 'messaging');
-  Object.defineProperty(admin, 'messaging', {
-    configurable: true,
-    value: () => ({ sendEachForMulticast: async (m) => { sent.push(m); return { responses: m.tokens.map(() => ({ success: true })) }; } }),
-  });
+  // Replace Messaging with a recording stub (no network).
+  fb.overrideForTests('messaging', () => ({ sendEachForMulticast: async (m) => { sent.push(m); return { responses: m.tokens.map(() => ({ success: true })) }; } }));
   try {
     await mkUser('sx', { role: 'petOwner' });
     await mkUser('rx', { role: 'petOwner' });
@@ -315,7 +311,7 @@ async function main() {
       !(await exists('notifications/late1')) && (await data('conversations/rx_sx')).lastMessage === moderation.HIDDEN_PLACEHOLDER);
     report('R6 hidden messages are never pushed', sent.length === 1);
   } finally {
-    if (ownDesc) Object.defineProperty(admin, 'messaging', ownDesc); else delete admin.messaging;
+    fb.overrideForTests('messaging', null);
   }
 
   // ═══ R7: self-reports ════════════════════════════════════════════════════

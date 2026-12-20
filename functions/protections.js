@@ -24,7 +24,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 const functions = require('firebase-functions/v1');
-const admin = require('firebase-admin');
+const fb = require('./firebase');
 
 /**
  * Per-operation limits. `perDay` and `perMinute` apply to each user;
@@ -111,10 +111,10 @@ async function consumeQuota(uid, op, now = Date.now(), { idempotencyKey } = {}) 
       'failed-precondition', 'The AI service is temporarily disabled.', { reason: 'ai_disabled' });
   }
 
-  const db = admin.firestore();
+  const db = fb.db();
   const day = new Date(now).toISOString().slice(0, 10);
   const minute = Math.floor(now / 60_000);
-  const expireAt = admin.firestore.Timestamp.fromMillis(now + 2 * 86_400_000);
+  const expireAt = fb.Timestamp.fromMillis(now + 2 * 86_400_000);
   const userRef = db.collection('usage_limits').doc(`${uid}__${day}`);
   const globalRef = db.collection('usage_limits').doc(`_global__${day}`);
   const claimRef = idempotencyKey ? db.collection('usage_limits').doc(`claim__${idempotencyKey}`) : null;
@@ -152,7 +152,7 @@ async function consumeQuota(uid, op, now = Date.now(), { idempotencyKey } = {}) 
       ops: { [op]: { count: usedToday + 1, minute, minuteCount: usedThisMinute + 1 } },
     }, { merge: true });
     if (claimRef) {
-      tx.set(claimRef, { op, uid, expireAt: admin.firestore.Timestamp.fromMillis(now + CLAIM_TTL_MS) });
+      tx.set(claimRef, { op, uid, expireAt: fb.Timestamp.fromMillis(now + CLAIM_TTL_MS) });
     }
   });
   return { duplicate };
@@ -170,7 +170,7 @@ let cachedAt = 0;
 async function securityConfig() {
   if (cachedConfig && Date.now() - cachedAt < CONFIG_CACHE_MS) return cachedConfig;
   try {
-    const snap = await admin.firestore().collection('system').doc('security').get();
+    const snap = await fb.db().collection('system').doc('security').get();
     const d = snap.data() || {};
     const units = Number.isInteger(d.aiDailyUnits) && d.aiDailyUnits >= 0
       ? Math.min(d.aiDailyUnits, MAX_GLOBAL_UNITS_PER_DAY)
@@ -230,7 +230,7 @@ let cachedCircuit = null;
 let circuitAt = 0;
 
 function circuitRef() {
-  return admin.firestore().collection('system').doc('ai_circuit');
+  return fb.db().collection('system').doc('ai_circuit');
 }
 
 async function readCircuit() {
@@ -275,7 +275,7 @@ async function assertAiAvailable(now = Date.now()) {
 async function recordAiFailure(kind, now = Date.now()) {
   const persistent = PERSISTENT_KINDS.includes(kind);
   try {
-    await admin.firestore().runTransaction(async (tx) => {
+    await fb.db().runTransaction(async (tx) => {
       const d = (await tx.get(circuitRef())).data() || {};
       const update = { lastKind: kind, updatedAt: now };
       if (persistent) {

@@ -25,7 +25,7 @@
 //  decision itself.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const admin = require('firebase-admin');
+const fb = require('./firebase');
 const protections = require('./protections');
 
 const DELETED_NAME = 'משתמש שנמחק';
@@ -39,8 +39,8 @@ const DELETION_LEASE_MS = 10 * 60 * 1000;
 /** ID tokens live for up to an hour; the post-deletion sweep waits longer than that. */
 const SWEEP_DELAY_MS = 75 * 60 * 1000;
 
-function db() { return admin.firestore(); }
-const { FieldValue, FieldPath } = admin.firestore;
+function db() { return fb.db(); }
+const { FieldValue, FieldPath } = fb;
 
 /** Deletes every doc matched by [query] (and its subcollections), in pages. */
 async function deleteQuery(query) {
@@ -68,7 +68,7 @@ async function updateQuery(query, update) {
 }
 
 function bucket() {
-  return admin.storage().bucket();
+  return fb.storage().bucket();
 }
 
 /** Storage object path from a Firebase Storage download URL of our bucket, or null. */
@@ -141,10 +141,10 @@ async function claimDeletion(uid, now) {
     if (userSnap.exists) tx.update(userRef, { accountDeletion: 'pending' });
     tx.set(jobRef, {
       status: 'in_progress',
-      startedAt: (job && job.startedAt) || admin.firestore.Timestamp.fromMillis(now),
-      lastAttemptAt: admin.firestore.Timestamp.fromMillis(now),
+      startedAt: (job && job.startedAt) || fb.Timestamp.fromMillis(now),
+      lastAttemptAt: fb.Timestamp.fromMillis(now),
       attempts: FieldValue.increment(1),
-      expireAt: admin.firestore.Timestamp.fromMillis(now + 90 * 86_400_000),
+      expireAt: fb.Timestamp.fromMillis(now + 90 * 86_400_000),
     }, { merge: true });
   });
 }
@@ -278,12 +278,12 @@ async function deleteAccountForUser(uid, now = Date.now()) {
   try {
     const steps = await deleteAccountData(uid);
     try {
-      await admin.auth().deleteUser(uid);
+      await fb.auth().deleteUser(uid);
     } catch (err) {
       if (err.code !== 'auth/user-not-found') throw err;
     }
     await jobRef.set({
-      status: 'completed', completedAt: admin.firestore.Timestamp.fromMillis(now), steps, swept: false,
+      status: 'completed', completedAt: fb.Timestamp.fromMillis(now), steps, swept: false,
     }, { merge: true });
     return steps;
   } catch (err) {
@@ -311,7 +311,7 @@ function secondsSinceSignIn(token, nowSeconds = Math.floor(Date.now() / 1000)) {
  * user's latest one — never a newer pending submission.
  */
 async function purgeVerificationDocuments(now = Date.now()) {
-  const cutoff = admin.firestore.Timestamp.fromMillis(now - VERIFICATION_RETENTION_DAYS * 86_400_000);
+  const cutoff = fb.Timestamp.fromMillis(now - VERIFICATION_RETENTION_DAYS * 86_400_000);
   let purged = 0;
   let failed = 0;
   let cursor = null;
@@ -443,15 +443,15 @@ async function cleanUpAfterAuthDeletion(uid, now = Date.now()) {
   await jobRef.set({
     status: 'in_progress',
     source: 'auth_deleted',
-    startedAt: (job && job.startedAt) || admin.firestore.Timestamp.fromMillis(now),
-    lastAttemptAt: admin.firestore.Timestamp.fromMillis(now),
+    startedAt: (job && job.startedAt) || fb.Timestamp.fromMillis(now),
+    lastAttemptAt: fb.Timestamp.fromMillis(now),
     attempts: FieldValue.increment(1),
-    expireAt: admin.firestore.Timestamp.fromMillis(now + 90 * 86_400_000),
+    expireAt: fb.Timestamp.fromMillis(now + 90 * 86_400_000),
   }, { merge: true });
   try {
     const steps = await deleteAccountData(uid);
     await jobRef.set({
-      status: 'completed', completedAt: admin.firestore.Timestamp.fromMillis(now), steps, swept: false,
+      status: 'completed', completedAt: fb.Timestamp.fromMillis(now), steps, swept: false,
     }, { merge: true });
     return 'completed';
   } catch (err) {
@@ -481,11 +481,11 @@ async function reportAdminAuthDeletion(uid, now = Date.now()) {
     const remaining = admins.docs.filter((doc) => doc.id !== uid && isRealAdmin(doc)).length;
     await db().collection('admin_audit').add({
       action: 'admin_signin_deleted', targetUid: uid, remainingRealAdmins: remaining,
-      createdAt: admin.firestore.Timestamp.fromMillis(now),
+      createdAt: fb.Timestamp.fromMillis(now),
     });
     if (remaining === 0) {
       await db().collection('system').doc('alerts').set({
-        noAdmin: { since: admin.firestore.Timestamp.fromMillis(now), lastAdminUid: uid },
+        noAdmin: { since: fb.Timestamp.fromMillis(now), lastAdminUid: uid },
       }, { merge: true });
       console.error(JSON.stringify({ event: 'no_real_admin', severity: 'CRITICAL' }));
     }

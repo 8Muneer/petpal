@@ -25,7 +25,7 @@ const accounts = require('../accounts.js');
 const protections = require('../protections.js');
 const migrate = require('../scripts/phase-d-migrate.js');
 const restoreAdmin = require('../scripts/restore-admin.js');
-const admin = require('firebase-admin');
+const fb = require('../firebase');
 
 let pass = 0;
 let fail = 0;
@@ -44,13 +44,13 @@ async function expectError(name, fn, code, reason) {
   }
 }
 
-const db = () => admin.firestore();
-const bucket = () => admin.storage().bucket(BUCKET);
+const db = () => fb.db();
+const bucket = () => fb.storage().bucket(BUCKET);
 const DAY = 86_400_000;
 const ctx = (uid, { verified = true } = {}) => ({ auth: { uid, token: { email_verified: verified } }, app: { appId: 'test' } });
 const data = async (path) => (await db().doc(path).get()).data();
 const exists = async (path) => (await db().doc(path).get()).exists;
-const claimsOf = async (uid) => (await admin.auth().getUser(uid)).customClaims || {};
+const claimsOf = async (uid) => (await fb.auth().getUser(uid)).customClaims || {};
 const snapOf = (path) => db().doc(path).get();
 const auditsFor = async (action, targetUid) => (await db().collection('admin_audit')
   .where('action', '==', action).where('targetUid', '==', targetUid).get()).docs.map((d) => d.data());
@@ -58,7 +58,7 @@ const notesFor = async (uid) => (await db().collection('notifications').where('u
 
 async function mkUser(uid, profile, { auth = true, emailVerified = false } = {}) {
   if (auth) {
-    await admin.auth().createUser({ uid, email: `${uid}@example.test`, password: 'secret123', emailVerified }).catch((e) => {
+    await fb.auth().createUser({ uid, email: `${uid}@example.test`, password: 'secret123', emailVerified }).catch((e) => {
       if (e.code !== 'auth/uid-already-exists') throw e;
     });
   }
@@ -126,7 +126,7 @@ async function main() {
   const cA = await claimsOf('provA');
   report('suspend: the restrictedUntil claim (seconds) is set for Storage rules',
     Math.abs(cA.restrictedUntil - Math.ceil(pA.suspendedUntil.toMillis() / 1000)) <= 1, JSON.stringify(cA));
-  const authA = await admin.auth().getUser('provA');
+  const authA = await fb.auth().getUser('provA');
   report('suspend: refresh tokens were revoked (existing sessions must re-authenticate)',
     !!authA.tokensValidAfterTime && Date.parse(authA.tokensValidAfterTime) >= t0 - 2000);
   report('suspend: live listings hidden with deactivatedBySystem; an already-off listing untouched',
@@ -198,7 +198,7 @@ async function main() {
   report('claims: a role change keeps the restrictedUntil claim', typeof rc.restrictedUntil === 'number', JSON.stringify(rc));
 
   // An expired suspension is no restriction.
-  await mkUser('expiredU', { role: 'petOwner', isActive: false, suspendedUntil: admin.firestore.Timestamp.fromMillis(Date.now() - DAY) });
+  await mkUser('expiredU', { role: 'petOwner', isActive: false, suspendedUntil: fb.Timestamp.fromMillis(Date.now() - DAY) });
   report('requireActiveAccount: an expired suspension passes', !!(await trust.requireActiveAccount('expiredU')));
   report('restrictionState: legacy isActive:false (no date) is a ban',
     trust.restrictionState({ isActive: false }).kind === 'banned');
@@ -421,7 +421,7 @@ async function main() {
   // ═══ Last-admin Auth self-deletion: detect, alert, recover ═══════════════
   await d.doc('users/adm2').update({ role: 'petOwner' }); // only 'adm' is a real admin now
   await mkUser('mockAdmin', { role: 'admin', isMock: true }, { auth: false });
-  await admin.auth().deleteUser('adm');
+  await fb.auth().deleteUser('adm');
   await test.wrap(fns.onAuthUserDeleted)({ uid: 'adm' });
   const alert = await data('system/alerts');
   report('last admin deleted their sign-in → system/alerts.noAdmin raised', !!alert && !!alert.noAdmin && alert.noAdmin.lastAdminUid === 'adm');
@@ -430,7 +430,7 @@ async function main() {
 
   const unverified = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatA']);
   report('restore-admin: refuses an account whose email isn\'t verified', unverified.refusal === 'email_not_verified');
-  await admin.auth().updateUser('chatA', { emailVerified: true });
+  await fb.auth().updateUser('chatA', { emailVerified: true });
   const dry = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatA']);
   report('restore-admin: dry run changes nothing', dry.eligible === true && dry.changed === false && (await data('users/chatA')).role === 'petOwner');
   let noEmailErr = null;
@@ -445,7 +445,7 @@ async function main() {
   report('restore-admin: --apply grants admin (profile + claim), clears the alert, audits',
     applied.changed === true && (await data('users/chatA')).role === 'admin' && (await claimsOf('chatA')).role === 'admin' &&
     !(await data('system/alerts')).noAdmin && (await auditsFor('restore_admin', 'chatA')).length === 1);
-  await admin.auth().updateUser('chatB', { emailVerified: true });
+  await fb.auth().updateUser('chatB', { emailVerified: true });
   const again = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatB', '--email', 'chatB@example.test', '--apply']);
   report('restore-admin: refuses while a real admin exists (use setUserRole)', again.refusal === 'admins_exist_use_setUserRole');
 
