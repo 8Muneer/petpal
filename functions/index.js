@@ -781,7 +781,7 @@ exports.compareLostFoundPair = functions
     // again. A changed post (new version) is compared afresh.
     const aiKey = `ai_compare:${uid}:${postId1}|${postId2}:` +
       `${idem.versionOf(snap1)}|${idem.versionOf(snap2)}:${GEMINI_MODEL}`;
-    const once = await idem.aiOnce(aiKey, { leaseMs: 125_000, cacheMs: AI_CACHE_MS, waitMs: 90_000 }, async () => {
+    const once = await idem.aiOnce(aiKey, { leaseMs: 125_000, cacheMs: AI_CACHE_MS, waitMs: 90_000, ownerUid: uid }, async () => {
       // Images are downloaded and normalized before anything is charged.
       const [image1, image2] = await Promise.all([_fetchImage(post1.imageUrl), _fetchImage(post2.imageUrl)]);
       if (!image1 || !image2) {
@@ -1260,7 +1260,7 @@ exports.triageReport = functions
   // Gemini call: cached for AI_CACHE_MS, and a concurrent duplicate waits.
   const aiKey = `ai_triage:${context.auth.uid}:` +
     `${idem.hashId(JSON.stringify([type, reason, content]))}:${GEMINI_MODEL}`;
-  const once = await idem.aiOnce(aiKey, { leaseMs: 65_000, cacheMs: AI_CACHE_MS, waitMs: 45_000 },
+  const once = await idem.aiOnce(aiKey, { leaseMs: 65_000, cacheMs: AI_CACHE_MS, waitMs: 45_000, ownerUid: context.auth.uid },
     () => _triageOnce(context.auth.uid, geminiKey, { type, reason, content }));
   if (once.busy) {
     throw new functions.https.HttpsError(
@@ -1585,20 +1585,7 @@ exports.accountDeletionMaintenance = functions
  */
 exports.onAuthUserDeleted = functions
   .runWith({ timeoutSeconds: 540, memory: '512MB' })
-  .auth.user().onDelete(async (user) => {
-    // Phase D: Firebase lets a user delete their own sign-in directly (the
-    // Auth REST API), and nothing can block that — so an admin could remove
-    // themselves outside the app's last-admin check. That can't be prevented,
-    // only detected: it's audited, and if no real admin remains an alert is
-    // raised (system/alerts + an error log) for the project owner, who
-    // restores admin access with functions/scripts/restore-admin.js.
-    const profile = await trust.profileOf(user.uid).catch(() => null);
-    const wasRealAdmin = !!profile && profile.role === 'admin' && profile.isMock !== true;
-    const outcome = await accounts.cleanUpAfterAuthDeletion(user.uid);
-    console.log(`[onAuthUserDeleted] ${outcome}`);
-    if (wasRealAdmin && outcome !== 'skipped') await accounts.reportAdminAuthDeletion(user.uid);
-    return null;
-  });
+  .auth.user().onDelete((user) => accounts.handleAuthUserDeleted(user && user.uid));
 
 /**
  * PRIV-2: admins view ID and selfie photos only through this function.

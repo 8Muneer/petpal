@@ -188,9 +188,10 @@ async function withJobLease(job, { leaseMs }, fn) {
  * Paid AI calls. One execution per key at a time; its successful result is
  * reused for cacheMs. compute() is where quota is consumed and Gemini called,
  * so waiting and cached callers are never charged. A failed compute stores
- * nothing (the next request tries again).
+ * nothing (the next request tries again). ownerUid (the caller) is stored so
+ * account deletion can remove the user's cached answers (F-4).
  */
-async function aiOnce(key, { leaseMs, cacheMs, waitMs, pollMs = 1000 }, compute) {
+async function aiOnce(key, { leaseMs, cacheMs, waitMs, pollMs = 1000, ownerUid = null }, compute) {
   const ref = ledgerRef(key);
   const deadline = Date.now() + waitMs;
   for (;;) {
@@ -204,7 +205,7 @@ async function aiOnce(key, { leaseMs, cacheMs, waitMs, pollMs = 1000 }, compute)
       }
       if (d && d.state === 'running' && d.leaseUntil && d.leaseUntil.toMillis() > now) return { state: 'busy' };
       tx.set(ref, {
-        kind: kindOf(key), state: 'running', token, attempts: ((d && d.attempts) || 0) + 1,
+        kind: kindOf(key), state: 'running', token, attempts: ((d && d.attempts) || 0) + 1, ownerUid,
         leaseUntil: fb.Timestamp.fromMillis(now + leaseMs), expireAt: fb.Timestamp.fromMillis(now + Math.max(leaseMs, cacheMs)),
       });
       return { state: 'acquired' };
@@ -224,7 +225,7 @@ async function aiOnce(key, { leaseMs, cacheMs, waitMs, pollMs = 1000 }, compute)
         const d = snap.exists ? snap.data() : null;
         if (d && d.token !== token && d.state === 'done') return; // a takeover finished first
         tx.set(ref, {
-          kind: kindOf(key), state: 'done', token, result,
+          kind: kindOf(key), state: 'done', token, result, ownerUid,
           cachedUntil: fb.Timestamp.fromMillis(done + cacheMs), expireAt: fb.Timestamp.fromMillis(done + cacheMs),
         });
       });

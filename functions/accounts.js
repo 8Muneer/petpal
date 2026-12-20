@@ -38,6 +38,12 @@ const PAGE = 300;
 const DELETION_LEASE_MS = 10 * 60 * 1000;
 /** ID tokens live for up to an hour; the post-deletion sweep waits longer than that. */
 const SWEEP_DELAY_MS = 75 * 60 * 1000;
+/** F-4 reconciliation: profiles checked against Firebase Auth per maintenance run. */
+const RECONCILE_PAGE = 300;
+/** F-4: a profile whose sign-in is missing is cleaned up only if still missing this much later. */
+const ORPHAN_CONFIRM_MS = 60 * 60 * 1000;
+/** Job states that mean someone is already handling the account. */
+const ACTIVE_JOB_STATES = ['in_progress', 'failed', 'orphan_suspected', 'orphan_reported', 'needs_attention', 'blocked_last_admin'];
 
 function db() { return fb.db(); }
 const { FieldValue, FieldPath } = fb;
@@ -210,6 +216,10 @@ async function deleteAccountData(uid) {
   steps.usageCounters = await deleteQuery(d.collection('usage_limits')
     .where(FieldPath.documentId(), '>=', `${uid}__`)
     .where(FieldPath.documentId(), '<', `${uid}__`));
+  // F-4: idempotency claims (Lost & Found auto-match, reports) and the F-3
+  // cached AI answers (compare / triage) requested by this user.
+  steps.usageClaims = await deleteQuery(d.collection('usage_limits').where('uid', '==', uid));
+  steps.aiCache = await deleteQuery(d.collection('system_events').where('ownerUid', '==', uid));
 
   // ── Shared records: anonymize the deleted user's identity ──
   const ownerBookings = await d.collection('booking_requests').where('ownerUid', '==', uid).get();
@@ -408,8 +418,17 @@ async function accountDeletionMaintenance(now = Date.now()) {
     }
     result.retried++;
     try {
-      await deleteAccountForUser(doc.id, now);
-      result.completed++;
+      // F-4: a deletion that started because the sign-in was already gone is
+      // retried on that path (re-confirms with Auth; no last-admin refusal,
+      // the sign-in no longer exists). User-requested ones keep their path.
+      const src = doc.data().source;
+      if (src === 'auth_deleted' || src === 'reconciliation') {
+        const outcome = await cleanUpAfterAuthDeletion(doc.id, now, { source: src });
+        if (outcome === 'completed') result.completed++;
+      } else {
+        await deleteAccountForUser(doc.id, now);
+        result.completed++;
+      }
     } catch (err) {
       if (err.code === 'last_admin') {
         // Nothing was deleted; needs another admin first. Stop retrying.
@@ -423,16 +442,44 @@ async function accountDeletionMaintenance(now = Date.now()) {
   const sweep = await sweepDeletedAccounts(now);
   result.swept = sweep.swept;
   result.sweepFailed = sweep.failed;
+  result.reconcile = await reconcileOrphanedProfiles(now).catch((err) => {
+    console.error('[accountDeletionMaintenance] reconciliation stopped:', protections.sanitize(err, 120));
+    return { error: true };
+  });
   return result;
 }
 
 /**
- * The Firebase Auth account is already gone — deleted by an older app build
- * (which deleted the sign-in directly from the client) or from the console.
- * Finish the data deletion so nothing is left half-deleted. Skipped when
- * deleteAccount itself is running or has finished (it deletes Auth too).
+ * F-4: true only when Firebase Auth positively reports that [uid] has no
+ * account (auth/user-not-found). Any other failure (network, quota, 5xx)
+ * throws, so a transient Auth problem can never lead to deleting the data of
+ * an account that still exists.
  */
-async function cleanUpAfterAuthDeletion(uid, now = Date.now()) {
+async function confirmAuthUserGone(uid) {
+  try {
+    await fb.auth().getUser(uid);
+    return false;
+  } catch (err) {
+    if (err && err.code === 'auth/user-not-found') return true;
+    throw err;
+  }
+}
+
+/**
+ * The Firebase Auth account is already gone — deleted by an older app build
+ * (which deleted the sign-in directly from the client), from the console, by
+ * a bulk Admin SDK deletion (which fires no event), or found missing by the
+ * reconciliation scan. Finishes the data deletion so nothing is left
+ * half-deleted. One workflow for every such entry point (1st-gen trigger,
+ * 2nd-gen trigger, maintenance retry, reconciliation):
+ *  - claimed in a transaction (concurrent or repeated deliveries skip);
+ *  - skipped when deleteAccount itself is running or has finished;
+ *  - the account's absence is re-confirmed with Auth before anything is
+ *    deleted; if the account exists, nothing is deleted ('user_exists');
+ *  - a failure records 'failed' and accountDeletionMaintenance retries it.
+ * Returns 'completed' | 'skipped' | 'user_exists'.
+ */
+async function cleanUpAfterAuthDeletion(uid, now = Date.now(), { source = 'auth_deleted' } = {}) {
   const jobRef = db().collection('account_deletions').doc(uid);
   // F-3: claimed in a transaction, so two deliveries of the same Auth event
   // (at least once) can't both run the deletion at the same time.
@@ -446,7 +493,7 @@ async function cleanUpAfterAuthDeletion(uid, now = Date.now()) {
     }
     tx.set(jobRef, {
       status: 'in_progress',
-      source: 'auth_deleted',
+      source: (job && job.source) || source,
       startedAt: (job && job.startedAt) || fb.Timestamp.fromMillis(now),
       lastAttemptAt: fb.Timestamp.fromMillis(now),
       attempts: FieldValue.increment(1),
@@ -456,18 +503,42 @@ async function cleanUpAfterAuthDeletion(uid, now = Date.now()) {
   });
   if (!claimed) return 'skipped';
   try {
+    if (!(await confirmAuthUserGone(uid))) {
+      await jobRef.set({ status: 'cancelled_user_exists', cancelledAt: fb.Timestamp.fromMillis(now) }, { merge: true });
+      return 'user_exists';
+    }
+    // Phase D: an admin's sign-in removed outside the app is audited (and
+    // alerts when no real admin is left). Done here, before the profile is
+    // deleted, so every path (trigger, retry, reconciliation) reports it;
+    // reportAdminAuthDeletion is idempotent and never throws.
+    const profile = (await db().collection('users').doc(uid).get()).data();
+    if (profile && profile.role === 'admin' && profile.isMock !== true) await reportAdminAuthDeletion(uid, now);
     const steps = await deleteAccountData(uid);
     await jobRef.set({
       status: 'completed', completedAt: fb.Timestamp.fromMillis(now), steps, swept: false,
     }, { merge: true });
     return 'completed';
   } catch (err) {
-    // accountDeletionMaintenance retries it.
+    // accountDeletionMaintenance retries it (and re-confirms with Auth first).
     await jobRef.set({
       status: 'failed', failedAt: FieldValue.serverTimestamp(), error: protections.sanitize(err, 160),
     }, { merge: true }).catch(() => {});
     throw err;
   }
+}
+
+/**
+ * Handler for "a Firebase Auth account was deleted", shared by the 1st-gen
+ * trigger (index.js onAuthUserDeleted) and the prepared 2nd-gen trigger
+ * (gen2/auth-user-deleted.js). Phase D: an admin may remove their own sign-in
+ * outside the app; that can't be prevented, only detected: it's audited, and
+ * an alert is raised if no real admin remains.
+ */
+async function handleAuthUserDeleted(uid, now = Date.now()) {
+  if (typeof uid !== 'string' || !uid) return 'skipped';
+  const outcome = await cleanUpAfterAuthDeletion(uid, now, { source: 'auth_deleted' });
+  console.log(`[onAuthUserDeleted] ${outcome}`);
+  return outcome;
 }
 
 /** Number of real admins (see isRealAdmin). */
@@ -569,8 +640,120 @@ function isVerificationImagePath(name) {
   return typeof name === 'string' && /^(id_photos|selfie_photos)\/[^/]+$/.test(name);
 }
 
+/**
+ * F-4 reconciliation: finds profiles whose Firebase Auth account no longer
+ * exists although no deletion event or job ever recorded it (bulk Admin SDK
+ * deletions fire no event; an event can also be missed). Two phases per run:
+ *
+ *  1. Confirm: suspects detected at least ORPHAN_CONFIRM_MS ago are cleaned
+ *     up through cleanUpAfterAuthDeletion (which asks Auth once more). A real
+ *     admin is never removed automatically: the job becomes 'needs_attention'
+ *     and the no-admin alert path runs, for the owner to decide.
+ *  2. Scan: the next RECONCILE_PAGE profiles (cursor in
+ *     system/account_reconciliation) are checked with auth.getUsers (100 per
+ *     call). Profiles Auth reports as not found are only *suspected*
+ *     (account_deletions/{uid}.status = 'orphan_suspected'). If any Auth call
+ *     fails, the run stops without advancing the cursor and suspects nobody.
+ *
+ * Seeded demo profiles (isMock) and accounts already being deleted are not
+ * candidates.
+ *
+ * REPORT-ONLY unless system/privacy.orphanCleanupEnabled is true: confirmed
+ * orphans become 'orphan_reported' (counted and logged, nothing deleted), so
+ * the owner can review the first full pass before any data is removed. When
+ * enabled, reported orphans are cleaned up on the next run.
+ */
+async function reconcileOrphanedProfiles(now = Date.now(), { page = RECONCILE_PAGE } = {}) {
+  const d = db();
+  const stateRef = d.collection('system').doc('account_reconciliation');
+  const out = { scanned: 0, suspected: 0, confirmed: 0, userExists: 0, adminHeld: 0, passComplete: false };
+
+  const privacy = (await d.collection('system').doc('privacy').get()).data() || {};
+  const cleanupEnabled = privacy.orphanCleanupEnabled === true;
+  out.mode = cleanupEnabled ? 'cleanup' : 'report';
+  out.reported = 0;
+
+  // ── Confirm earlier suspects (a run's own new suspects wait for a later run) ──
+  const states = cleanupEnabled ? ['orphan_suspected', 'orphan_reported'] : ['orphan_suspected'];
+  const suspects = await d.collection('account_deletions').where('status', 'in', states).limit(50).get();
+  for (const doc of suspects.docs) {
+    const at = doc.data().detectedAt;
+    if (!at || !at.toMillis || now - at.toMillis() < ORPHAN_CONFIRM_MS) continue;
+    if (!cleanupEnabled) {
+      if (await confirmAuthUserGone(doc.id)) {
+        await doc.ref.update({ status: 'orphan_reported', reportedAt: fb.Timestamp.fromMillis(now) });
+        out.reported++;
+      } else {
+        await doc.ref.update({ status: 'cancelled_user_exists', cancelledAt: fb.Timestamp.fromMillis(now) });
+        out.userExists++;
+      }
+      continue;
+    }
+    const profile = (await d.collection('users').doc(doc.id).get()).data();
+    if (profile && profile.role === 'admin' && profile.isMock !== true) {
+      if (await confirmAuthUserGone(doc.id)) {
+        await doc.ref.update({ status: 'needs_attention', reason: 'admin_without_signin', heldAt: fb.Timestamp.fromMillis(now) });
+        await reportAdminAuthDeletion(doc.id, now);
+        out.adminHeld++;
+      } else {
+        await doc.ref.update({ status: 'cancelled_user_exists', cancelledAt: fb.Timestamp.fromMillis(now) });
+        out.userExists++;
+      }
+      continue;
+    }
+    const outcome = await cleanUpAfterAuthDeletion(doc.id, now, { source: 'reconciliation' });
+    if (outcome === 'completed') out.confirmed++;
+    if (outcome === 'user_exists') out.userExists++;
+  }
+
+  // ── Scan the next page of profiles ──
+  const state = (await stateRef.get()).data() || {};
+  let q = d.collection('users').orderBy(FieldPath.documentId()).select('role', 'isMock', 'accountDeletion').limit(page);
+  if (state.cursor) q = q.startAfter(state.cursor);
+  const snap = await q.get();
+  out.scanned = snap.size;
+  const candidates = snap.docs.filter((doc) => {
+    const p = doc.data() || {};
+    return p.isMock !== true && p.accountDeletion !== 'pending';
+  }).map((doc) => doc.id);
+
+  const missing = [];
+  for (let i = 0; i < candidates.length; i += 100) {
+    const chunk = candidates.slice(i, i + 100);
+    // Throws on any Auth failure: nothing is suspected and the cursor stays.
+    const res = await fb.auth().getUsers(chunk.map((uid) => ({ uid })));
+    for (const id of res.notFound || []) if (id && id.uid) missing.push(id.uid);
+  }
+  for (const uid of missing) {
+    const jobRef = d.collection('account_deletions').doc(uid);
+    const created = await d.runTransaction(async (tx) => {
+      const job = await tx.get(jobRef);
+      if (job.exists && ACTIVE_JOB_STATES.includes(job.data().status)) return false;
+      tx.set(jobRef, {
+        status: 'orphan_suspected', source: 'reconciliation', detectedAt: fb.Timestamp.fromMillis(now),
+        attempts: 0, expireAt: fb.Timestamp.fromMillis(now + 90 * 86_400_000),
+      }, { merge: true });
+      return true;
+    });
+    if (created) out.suspected++;
+  }
+
+  if (snap.size < page) {
+    out.passComplete = true;
+    await stateRef.set({ cursor: FieldValue.delete(), lastFullPassAt: fb.Timestamp.fromMillis(now), passes: FieldValue.increment(1) }, { merge: true });
+  } else {
+    await stateRef.set({ cursor: snap.docs[snap.docs.length - 1].id, updatedAt: fb.Timestamp.fromMillis(now) }, { merge: true });
+  }
+  return out;
+}
+
 module.exports = {
   deleteAccountForUser,
+  handleAuthUserDeleted,
+  confirmAuthUserGone,
+  reconcileOrphanedProfiles,
+  RECONCILE_PAGE,
+  ORPHAN_CONFIRM_MS,
   accountDeletionMaintenance,
   cleanUpAfterAuthDeletion,
   reportAdminAuthDeletion,

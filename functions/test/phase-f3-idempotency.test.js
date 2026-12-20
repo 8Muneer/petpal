@@ -395,6 +395,7 @@ async function main() {
   report('…and the job is free again for the next tick', (await data(`${idem.LEDGER}/${idem.hashId('job:expireStaleBookings')}`)).state === 'idle');
 
   await mkUser('admGone', { role: 'admin' });
+  await fb.auth().deleteUser('admGone'); // F-4: the clean-up re-confirms the sign-in is gone
   const onAuthDel = test.wrap(fns.onAuthUserDeleted);
   await Promise.all([onAuthDel({ uid: 'admGone' }), onAuthDel({ uid: 'admGone' }), onAuthDel({ uid: 'admGone' })]);
   const audits = (await d.collection('admin_audit').where('action', '==', 'admin_signin_deleted').where('targetUid', '==', 'admGone').get()).size;
