@@ -55,6 +55,67 @@ field (10 days; AI results 10 minutes), and `trustMaintenance` deletes up to
 `system_events.expireAt` would make this automatic; enabling it is a production
 change that needs the owner's approval.
 
+Known limits of notification delivery:
+
+- **Push (FCM) is at least once.** A push is sent under a lease. If a function
+  instance dies after FCM accepted the message but before the lease is
+  recorded as finished, a later delivery of the same event sends it again.
+  Message pushes use the message id as the Android `tag` and the iOS
+  `apns-collapse-id`, so a repeat replaces the first notification on the
+  device instead of adding a second. On a device where the user has already
+  dismissed the first one, the repeat still shows.
+- **Triggers don't retry (`retry: false`).** If a delivery fails, that event's
+  push or in-app notification is not sent. Retrying failed deliveries would
+  need retry enabled, and that is a production change.
+- **In-app notifications are created at most once per event** (deterministic
+  ids), as long as the event's ledger record exists (10 days). After the user
+  deletes a notification, a repeat delivery inside that window doesn't
+  recreate it.
+- **Ledger clean-up keeps up to about 9,600 records a day** (400 per hourly
+  `trustMaintenance` run). A sustained higher event rate needs the TTL policy
+  described above.
+
+### Account deletion
+
+All deletion paths run one clean-up (`functions/accounts.js`):
+
+- the `deleteAccount` callable;
+- the Auth-deletion trigger (`onAuthUserDeleted`, 1st gen);
+- the prepared 2nd-gen trigger `functions/gen2/auth-user-deleted.js`. It is
+  not exported, so it isn't deployed.
+- hourly retries;
+- reconciliation.
+
+The clean-up is claimed per uid in a transaction. Before anything is deleted,
+Firebase Auth must answer `user-not-found` for that uid. An Auth error deletes
+nothing, and the job is retried later.
+
+Bulk Admin SDK deletions (`auth.deleteUsers`) fire no Auth event. The hourly
+`accountDeletionMaintenance` also checks 300 profiles per run against Auth. A
+profile whose sign-in is missing is first marked `orphan_suspected`, and is
+checked again an hour later.
+
+The check is **report-only** unless `system/privacy.orphanCleanupEnabled` is
+`true`. In report-only mode, confirmed orphans become `orphan_reported` and
+nothing is deleted. Review them in `account_deletions` before you enable
+clean-up; turning it on is a production data change. A real admin whose
+sign-in is missing is never deleted automatically. The job is set to
+`needs_attention`, the event is audited, and when no other admin is left the
+no-admin alert is raised.
+
+### Rating totals (`ratingSum`)
+
+Since F-3, `onReviewWrite` keeps `ratingSum` next to `ratingAverage` and
+`reviewCount`. Code from before F-3 doesn't update the field.
+
+- **After a rollback to pre-F-3 code**, run
+  `node scripts/rating-sum-reconcile.js --project <id>`. It is a read-only
+  report of counts only. Then, with the owner's approval, run it again with
+  `--apply --remove-rating-sum`.
+- **Before deploying F-3 code again**, run the report a second time. Remove
+  the field if any provider is inconsistent. F-3 code then restarts the sum
+  from `ratingAverage × reviewCount`.
+
 The Firebase emulators need **Java 21 or newer**. Every emulator script starts
 through `functions/scripts/with-java21.cjs`. It sets `JAVA_HOME`/`PATH` for that
 one command, using the first Java 21+ it finds in this order:
