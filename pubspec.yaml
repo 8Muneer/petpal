@@ -45,7 +45,7 @@ dependencies:
   # UI & Design System
   google_fonts: ^6.1.0
   flutter_svg: ^2.0.9
-  cached_network_image: ^3.3.0
+  cached_network_image: ^4.1.2
   flutter_staggered_animations: ^1.1.1
   speech_to_text: ^7.0.0
 
