@@ -26,6 +26,9 @@ String callableErrorMessage(
       return 'ה-AI לא החזיר תשובה תקינה. נסה/י שוב.';
     case 'matching_in_progress':
       return 'חיפוש ה-AI כבר מתבצע עבור הדיווח הזה. המתן/י לסיומו.';
+    // F-3: an identical AI request (compare / triage) is still running.
+    case 'ai_in_progress':
+      return 'בקשת ה-AI הזו כבר מתבצעת. המתן/י מספר שניות ונסה/י שוב.';
     case 'image_unusable':
       return 'לא ניתן לעבד את התמונה של אחד הדיווחים.';
     // Account deletion (PRIV-1).
