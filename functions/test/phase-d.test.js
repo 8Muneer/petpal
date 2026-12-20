@@ -11,12 +11,13 @@ process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
 process.env.FIREBASE_STORAGE_EMULATOR_HOST = '127.0.0.1:9199';
 process.env.STORAGE_EMULATOR_HOST = 'http://127.0.0.1:9199';
-process.env.GCLOUD_PROJECT = 'petpal-platform';
+process.env.GCLOUD_PROJECT = 'demo-petpal';
 process.env.MESSAGE_SCRUB_RETRY_MS = '50';
-const BUCKET = 'petpal-platform.firebasestorage.app';
-process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'petpal-platform', storageBucket: BUCKET });
+const BUCKET = 'demo-petpal.firebasestorage.app';
+process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'demo-petpal', storageBucket: BUCKET });
+require('./_emulator-guard.cjs').assertEmulatorOnly();
 
-const test = require('firebase-functions-test')({ projectId: 'petpal-platform', storageBucket: BUCKET });
+const test = require('firebase-functions-test')({ projectId: 'demo-petpal', storageBucket: BUCKET });
 const fns = require('../index.js');
 const trust = require('../trust.js');
 const moderation = require('../moderation.js');
@@ -427,25 +428,25 @@ async function main() {
   const adAudit = await auditsFor('admin_signin_deleted', 'adm');
   report('…and audited with remaining real admins = 0 (demo admins don\'t count)', adAudit.length === 1 && adAudit[0].remainingRealAdmins === 0);
 
-  const unverified = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA']);
+  const unverified = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatA']);
   report('restore-admin: refuses an account whose email isn\'t verified', unverified.refusal === 'email_not_verified');
   await admin.auth().updateUser('chatA', { emailVerified: true });
-  const dry = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA']);
+  const dry = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatA']);
   report('restore-admin: dry run changes nothing', dry.eligible === true && dry.changed === false && (await data('users/chatA')).role === 'petOwner');
   let noEmailErr = null;
-  try { await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA', '--apply']); } catch (e) { noEmailErr = e; }
+  try { await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatA', '--apply']); } catch (e) { noEmailErr = e; }
   report('restore-admin: --apply requires the account\'s email as a second identification', !!noEmailErr && (await data('users/chatA')).role === 'petOwner');
-  const mismatch = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA', '--email', 'someone-else@example.test', '--apply']);
+  const mismatch = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatA', '--email', 'someone-else@example.test', '--apply']);
   report('restore-admin: a mismatching email is refused (wrong account never promoted)',
     mismatch.refusal === 'email_mismatch' && mismatch.changed === false && (await data('users/chatA')).role === 'petOwner');
-  const refused = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'ownerBan', '--email', 'ownerBan@example.test', '--apply']);
+  const refused = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'ownerBan', '--email', 'ownerBan@example.test', '--apply']);
   report('restore-admin: refuses a restricted account', refused.refusal === 'restricted' && (await data('users/ownerBan')).role === 'petOwner');
-  const applied = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatA', '--email', 'CHATA@example.test', '--apply']);
+  const applied = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatA', '--email', 'CHATA@example.test', '--apply']);
   report('restore-admin: --apply grants admin (profile + claim), clears the alert, audits',
     applied.changed === true && (await data('users/chatA')).role === 'admin' && (await claimsOf('chatA')).role === 'admin' &&
     !(await data('system/alerts')).noAdmin && (await auditsFor('restore_admin', 'chatA')).length === 1);
   await admin.auth().updateUser('chatB', { emailVerified: true });
-  const again = await restoreAdmin.run(['--project', 'petpal-platform', '--uid', 'chatB', '--email', 'chatB@example.test', '--apply']);
+  const again = await restoreAdmin.run(['--project', 'demo-petpal', '--uid', 'chatB', '--email', 'chatB@example.test', '--apply']);
   report('restore-admin: refuses while a real admin exists (use setUserRole)', again.refusal === 'admins_exist_use_setUserRole');
 
   // ═══ Phase D migration ═══════════════════════════════════════════════════
@@ -454,22 +455,22 @@ async function main() {
   await mkUser('migLegacy', { role: 'petOwner', isActive: false });
   await mkUser('migProv', { role: 'serviceProvider', isVerified: false });
   await d.doc('walk_services/wsMig').set({ providerUid: 'migProv', isActive: true });
-  const dryRun = await migrate.run(['--project', 'petpal-platform']);
+  const dryRun = await migrate.run(['--project', 'demo-petpal']);
   report('migration dry run: reports work and writes nothing',
     dryRun.users.toExempt > 0 && dryRun.users.exempted === 0 && (await data('users/mig1')).emailVerificationExempt === undefined &&
     dryRun.providerActivity.ineligibleLiveListings >= 1 && dryRun.errors === 0, JSON.stringify(dryRun));
   const CUTOFF = new Date(Date.now() + 60_000).toISOString();
-  const applyRun = await migrate.run(['--project', 'petpal-platform', '--apply', '--created-before', CUTOFF]);
+  const applyRun = await migrate.run(['--project', 'demo-petpal', '--apply', '--created-before', CUTOFF]);
   report('migration: existing unverified accounts get the exemption; verified ones don\'t need it',
     (await data('users/mig1')).emailVerificationExempt === true && (await data('users/mig2')).emailVerificationExempt === undefined && applyRun.errors === 0);
   const leg = await data('users/migLegacy');
   report('migration: a pre-Phase-D deactivation becomes a recorded ban with the Storage claim',
     leg.restriction.kind === 'banned' && leg.restriction.by === 'migration' && (await claimsOf('migLegacy')).restrictedUntil === trust.PERMANENT_UNTIL_SECONDS);
   report('migration: listings are only reported unless --deactivate-ineligible-listings', (await data('walk_services/wsMig')).isActive === true);
-  await migrate.run(['--project', 'petpal-platform', '--apply', '--created-before', CUTOFF, '--deactivate-ineligible-listings']);
+  await migrate.run(['--project', 'demo-petpal', '--apply', '--created-before', CUTOFF, '--deactivate-ineligible-listings']);
   report('migration: with the flag, ineligible live listings are hidden (restorable)',
     (await data('walk_services/wsMig')).isActive === false && (await data('walk_services/wsMig')).deactivatedBySystem === true);
-  const second = await migrate.run(['--project', 'petpal-platform']);
+  const second = await migrate.run(['--project', 'demo-petpal']);
   report('migration: idempotent — a re-run finds nothing left to do',
     second.users.toExempt === 0 && second.users.legacyRestrictionsToMigrate === 0 && second.providerActivity.ineligibleLiveListings === 0, JSON.stringify(second.users));
 

@@ -12,9 +12,11 @@ import { readFileSync } from 'fs';
 import {
   setDoc, doc, updateDoc, getDoc, getDocs, collection, query, where, writeBatch,
 } from 'firebase/firestore';
+import guard from './_emulator-guard.cjs';
+guard.assertEmulatorOnly();
 
 const testEnv = await initializeTestEnvironment({
-  projectId: 'petpal-platform',
+  projectId: 'demo-petpal',
   firestore: { rules: readFileSync('firestore.rules', 'utf8') },
 });
 

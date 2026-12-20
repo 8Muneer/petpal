@@ -22,12 +22,13 @@ process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
 process.env.FIREBASE_STORAGE_EMULATOR_HOST = '127.0.0.1:9199';
 process.env.STORAGE_EMULATOR_HOST = 'http://127.0.0.1:9199';
-process.env.GCLOUD_PROJECT = 'petpal-platform';
+process.env.GCLOUD_PROJECT = 'demo-petpal';
 process.env.MESSAGE_SCRUB_RETRY_MS = '300';
-const BUCKET = 'petpal-platform.firebasestorage.app';
-process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'petpal-platform', storageBucket: BUCKET });
+const BUCKET = 'demo-petpal.firebasestorage.app';
+process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'demo-petpal', storageBucket: BUCKET });
+require('./_emulator-guard.cjs').assertEmulatorOnly();
 
-const test = require('firebase-functions-test')({ projectId: 'petpal-platform', storageBucket: BUCKET });
+const test = require('firebase-functions-test')({ projectId: 'demo-petpal', storageBucket: BUCKET });
 const fns = require('../index.js');
 const trust = require('../trust.js');
 const moderation = require('../moderation.js');
@@ -378,9 +379,9 @@ async function main() {
   await d.doc('users/mBad').update({ isActive: true });
   await d.doc('users/mBad').update({ suspendedUntil: 'tomorrow' });
   let noCutoff = null;
-  try { await migrate.run(['--project', 'petpal-platform', '--apply']); } catch (e) { noCutoff = e; }
+  try { await migrate.run(['--project', 'demo-petpal', '--apply']); } catch (e) { noCutoff = e; }
   report('R9 --apply without an explicit exemption cutoff is refused', !!noCutoff && (await data('users/mOld')).emailVerificationExempt === undefined);
-  const dry = await migrate.run(['--project', 'petpal-platform']);
+  const dry = await migrate.run(['--project', 'demo-petpal']);
   report('R9 dry run: no Firestore writes and NO Auth writes (legacy claim not set)',
     (await data('users/mLegacy')).restriction === undefined && (await claimsOf('mLegacy')).restrictedUntil === undefined &&
     dry.errors === 0 && dry.ops.expectedAuthWrites >= 1, JSON.stringify(dry.ops));
@@ -390,16 +391,16 @@ async function main() {
     typeof dry.providerActivity.ofWhichNotStarted === 'number' && typeof dry.providerActivity.ofWhichUnderWayOrAwaitingConfirmation === 'number');
   const out = JSON.stringify(dry);
   report('R9 output contains no uids or emails', !out.includes('mOld') && !out.includes('@example.test') && !out.includes('mLegacy'));
-  const applied = await migrate.run(['--project', 'petpal-platform', '--apply', '--created-before', cutoff]);
+  const applied = await migrate.run(['--project', 'demo-petpal', '--apply', '--created-before', cutoff]);
   report('R9 accounts created BEFORE the cutoff are exempted; one created after is NOT',
     (await data('users/mOld')).emailVerificationExempt === true && (await data('users/mNew')).emailVerificationExempt === undefined &&
     applied.users.notExemptedCreatedAfterCutoff >= 1, JSON.stringify(applied.users));
   report('R9 apply: legacy deactivation recorded + claim mirrors the profile',
     (await data('users/mLegacy')).restriction.by === 'migration' && (await claimsOf('mLegacy')).restrictedUntil === trust.PERMANENT_UNTIL_SECONDS);
-  const re = await migrate.run(['--project', 'petpal-platform', '--apply', '--created-before', cutoff]);
+  const re = await migrate.run(['--project', 'demo-petpal', '--apply', '--created-before', cutoff]);
   report('R9 re-run (resume) is idempotent', re.users.exempted === 0 && re.users.legacyRestrictionsMigrated === 0 && re.errors === 0, JSON.stringify(re.users));
   // A reconciliation pass with a later cutoff picks up the gap sign-up.
-  const recon = await migrate.run(['--project', 'petpal-platform', '--apply', '--created-before', new Date(Date.now() + 60_000).toISOString()]);
+  const recon = await migrate.run(['--project', 'demo-petpal', '--apply', '--created-before', new Date(Date.now() + 60_000).toISOString()]);
   report('R9 reconciliation pass (later cutoff) exempts the account created in between',
     (await data('users/mNew')).emailVerificationExempt === true && recon.users.exempted >= 1);
 

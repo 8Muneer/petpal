@@ -7,11 +7,12 @@ process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
 process.env.FIREBASE_STORAGE_EMULATOR_HOST = '127.0.0.1:9199';
 process.env.STORAGE_EMULATOR_HOST = 'http://127.0.0.1:9199';
-process.env.GCLOUD_PROJECT = 'petpal-platform';
-const BUCKET = 'petpal-platform.firebasestorage.app';
-process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'petpal-platform', storageBucket: BUCKET });
+process.env.GCLOUD_PROJECT = 'demo-petpal';
+const BUCKET = 'demo-petpal.firebasestorage.app';
+process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'demo-petpal', storageBucket: BUCKET });
+require('./_emulator-guard.cjs').assertEmulatorOnly();
 
-const test = require('firebase-functions-test')({ projectId: 'petpal-platform', storageBucket: BUCKET });
+const test = require('firebase-functions-test')({ projectId: 'demo-petpal', storageBucket: BUCKET });
 const myFunctions = require('../index.js');
 const accounts = require('../accounts.js');
 const migrate = require('../scripts/phase-c-migrate.js');
@@ -368,13 +369,13 @@ async function main() {
   await put('id_photos/m6');
   await d.doc('verification_requests/mr6').set({ userId: 'm6', status: 'approved', documents: [url('id_photos/m6')] });
   const dryBefore = JSON.stringify((await d.collection('users').get()).docs.map((x) => x.data()));
-  const dry = await migrate.run(['--project', 'petpal-platform', '--bucket', BUCKET]);
+  const dry = await migrate.run(['--project', 'demo-petpal', '--bucket', BUCKET]);
   report('dry run performs no writes at all',
     JSON.stringify((await d.collection('users').get()).docs.map((x) => x.data())) === dryBefore &&
     !(await exists('users/m1/private/account')));
   report('dry run reports work to do and changes nothing', dry.usersToMigrate >= 2 && dry.usersMigrated === 0 &&
     (await d.doc('users/m1').get()).data().email === 'm1@x.test' && dry.tokensToRevoke >= 1);
-  const applied = await migrate.run(['--project', 'petpal-platform', '--bucket', BUCKET, '--apply']);
+  const applied = await migrate.run(['--project', 'demo-petpal', '--bucket', BUCKET, '--apply']);
   const m1 = (await d.doc('users/m1').get()).data();
   const m1p = (await d.doc('users/m1/private/account').get()).data();
   report('apply: private fields moved out of the public profile', m1.email === undefined && m1.phone === undefined &&
@@ -404,7 +405,7 @@ async function main() {
     tokensNow);
   const [bytesNow] = await bucket().file('id_photos/m1').download();
   report('apply: the image itself is unchanged', bytesNow.equals(Buffer.from([0xff, 0xd8, 0xff])));
-  const again = await migrate.run(['--project', 'petpal-platform', '--bucket', BUCKET, '--apply']);
+  const again = await migrate.run(['--project', 'demo-petpal', '--bucket', BUCKET, '--apply']);
   report('re-running the migration finds nothing left to do', again.usersToMigrate === 0 && again.requestsToMigrate === 0 &&
     again.tokensToRevoke === 0, JSON.stringify(again));
   report('migration output contains no personal data', !JSON.stringify(applied).match(/@|050|m1|id_photos/));
@@ -423,13 +424,13 @@ async function main() {
     }
     return out;
   };
-  const racedRun = await migrate.run(['--project', 'petpal-platform', '--bucket', BUCKET, '--apply']);
+  const racedRun = await migrate.run(['--project', 'demo-petpal', '--bucket', BUCKET, '--apply']);
   FileP.download = realDownload;
   const [m7bytes] = await bucket().file('id_photos/m7').download();
   report('token revocation never overwrites a photo re-uploaded meanwhile (counted as an error, re-run later)',
     m7bytes.equals(Buffer.from([1, 2, 3])) && racedRun.errors >= 1, JSON.stringify(racedRun.errorCodes));
-  const finalRun = await migrate.run(['--project', 'petpal-platform', '--bucket', BUCKET, '--apply']);
-  const verify = await migrate.run(['--project', 'petpal-platform', '--bucket', BUCKET]);
+  const finalRun = await migrate.run(['--project', 'demo-petpal', '--bucket', BUCKET, '--apply']);
+  const verify = await migrate.run(['--project', 'demo-petpal', '--bucket', BUCKET]);
   report('integrity check: after a final re-run, a dry run finds nothing left (all counts 0)',
     finalRun.errors === 0 && verify.usersToMigrate === 0 && verify.requestsToMigrate === 0 && verify.tokensToRevoke === 0,
     JSON.stringify(verify));

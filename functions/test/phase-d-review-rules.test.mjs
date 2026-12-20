@@ -11,9 +11,11 @@ import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebas
 import { readFileSync } from 'fs';
 import { setDoc, doc, updateDoc, deleteDoc, getDoc, addDoc, collection, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { ref, uploadBytes, deleteObject } from 'firebase/storage';
+import guard from './_emulator-guard.cjs';
+guard.assertEmulatorOnly();
 
 const testEnv = await initializeTestEnvironment({
-  projectId: 'petpal-platform',
+  projectId: 'demo-petpal',
   firestore: { rules: readFileSync('firestore.rules', 'utf8') },
   storage: { rules: readFileSync('storage.crossservice.rules', 'utf8') },
 });

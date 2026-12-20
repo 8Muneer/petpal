@@ -9,9 +9,10 @@
 
 process.env.FIRESTORE_EMULATOR_HOST = 'localhost:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST = 'localhost:9099';
-process.env.GCLOUD_PROJECT = 'petpal-platform';
+process.env.GCLOUD_PROJECT = 'demo-petpal';
+require('./_emulator-guard.cjs').assertEmulatorOnly();
 
-const test = require('firebase-functions-test')({ projectId: 'petpal-platform' });
+const test = require('firebase-functions-test')({ projectId: 'demo-petpal' });
 const myFunctions = require('../index.js');
 const admin = require('firebase-admin');
 

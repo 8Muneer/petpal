@@ -1,11 +1,15 @@
-﻿import 'package:firebase_app_check/firebase_app_check.dart';
+import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show SystemChrome, SystemUiMode, SystemUiOverlayStyle, rootBundle;
+import 'package:flutter/services.dart'
+    show SystemChrome, SystemUiMode, SystemUiOverlayStyle, rootBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:petpal/core/config/app_environment.dart';
+import 'package:petpal/core/config/firebase_bootstrap.dart';
+import 'package:petpal/core/monitoring/crash_reporting.dart';
 import 'package:petpal/core/services/notification_service.dart';
 
 import 'package:petpal/firebase_options.dart';
@@ -27,10 +31,17 @@ Future<void> main() async {
       );
     }
   });
+  // Phase E: the backend is chosen at build time (PETPAL_ENV). An unknown or
+  // unconfigured environment fails here, before any Firebase call.
+  final env = AppEnvironment.current;
   await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
+    options: env.firebaseOptions(DefaultFirebaseOptions.currentPlatform),
   );
-  await _activateAppCheck();
+  await connectToEmulatorsIfNeeded(env);
+  // Global error handlers; crash reports are sanitized and off unless the
+  // build opts in (see CrashReporting).
+  await CrashReporting.initialize(env);
+  if (!env.usesEmulators) await _activateAppCheck();
   FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
 
   // Edge-to-edge: the app draws behind the system nav bar and the bar

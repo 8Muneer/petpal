@@ -31,7 +31,7 @@
 //          accounts that existed before email verification was required.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const functions = require('firebase-functions');
+const functions = require('firebase-functions/v1');
 const admin = require('firebase-admin');
 
 const { FieldValue, Timestamp } = admin.firestore;

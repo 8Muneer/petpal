@@ -23,7 +23,7 @@
 //  All usage docs carry `expireAt` so a Firestore TTL policy can delete them.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const functions = require('firebase-functions');
+const functions = require('firebase-functions/v1');
 const admin = require('firebase-admin');
 
 /**

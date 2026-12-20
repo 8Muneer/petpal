@@ -14,9 +14,11 @@ import {
   Timestamp, writeBatch,
 } from 'firebase/firestore';
 import { ref, uploadBytes, deleteObject } from 'firebase/storage';
+import guard from './_emulator-guard.cjs';
+guard.assertEmulatorOnly();
 
 const testEnv = await initializeTestEnvironment({
-  projectId: 'petpal-platform',
+  projectId: 'demo-petpal',
   firestore: { rules: readFileSync('firestore.rules', 'utf8') },
   storage: { rules: readFileSync('storage.rules', 'utf8') },
 });

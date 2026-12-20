@@ -9,9 +9,11 @@
 
 process.env.FIRESTORE_EMULATOR_HOST = 'localhost:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST = 'localhost:9099';
-process.env.GCLOUD_PROJECT = 'petpal-platform';
+process.env.GCLOUD_PROJECT = 'demo-petpal';
+require('./_emulator-guard.cjs').assertEmulatorOnly();
 
-const test = require('firebase-functions-test')({ projectId: 'petpal-platform' });
+// storageBucket: the bucket the functions see (FIREBASE_CONFIG; set by the runtime in production).
+const test = require('firebase-functions-test')({ projectId: 'demo-petpal', storageBucket: 'demo-petpal.firebasestorage.app' });
 const myFunctions = require('../index.js');
 const protections = require('../protections.js');
 const admin = require('firebase-admin');
@@ -39,7 +41,7 @@ async function expectError(name, fn, code, reason) {
 }
 
 // ── fetch stub ────────────────────────────────────────────────────────────────
-const BUCKET = 'petpal-platform.firebasestorage.app';
+const BUCKET = 'demo-petpal.firebasestorage.app';
 const img = (path) =>
   `https://firebasestorage.googleapis.com/v0/b/${BUCKET}/o/${encodeURIComponent(path)}?alt=media&token=t`;
 let calls = [];

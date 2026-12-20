@@ -10,9 +10,11 @@
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
 import { readFileSync } from 'fs';
 import { ref, uploadBytes, getBytes } from 'firebase/storage';
+import guard from './_emulator-guard.cjs';
+guard.assertEmulatorOnly();
 
 const testEnv = await initializeTestEnvironment({
-  projectId: 'petpal-platform',
+  projectId: 'demo-petpal',
   storage: { rules: readFileSync('storage.rules', 'utf8') },
 });
 

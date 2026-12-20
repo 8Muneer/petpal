@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Petpal</string>
+	<string>PetPal</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -43,8 +43,6 @@
 	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>PetPal uses your location to show your neighborhood when creating a request</string>
-	<key>NSLocationAlwaysUsageDescription</key>
-	<string>PetPal uses your location to show your neighborhood when creating a request</string>
 	<key>NSCameraUsageDescription</key>
 	<string>PetPal uses the camera for profile photos and, for service providers, to photograph your ID and take a live selfie for identity verification</string>
 	<key>NSPhotoLibraryUsageDescription</key>
@@ -53,6 +51,12 @@
 	<string>PetPal needs microphone access so you can dictate your review by voice</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>PetPal uses speech recognition to convert your spoken review into text</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
+	<key>FirebaseCrashlyticsCollectionEnabled</key>
+	<false/>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>

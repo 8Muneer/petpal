@@ -7,13 +7,14 @@ process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
 process.env.FIREBASE_STORAGE_EMULATOR_HOST = '127.0.0.1:9199';
 process.env.STORAGE_EMULATOR_HOST = 'http://127.0.0.1:9199';
-process.env.GCLOUD_PROJECT = 'petpal-platform';
-const BUCKET = 'petpal-platform.firebasestorage.app';
-process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'petpal-platform', storageBucket: BUCKET });
+process.env.GCLOUD_PROJECT = 'demo-petpal';
+const BUCKET = 'demo-petpal.firebasestorage.app';
+process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'demo-petpal', storageBucket: BUCKET });
+require('./_emulator-guard.cjs').assertEmulatorOnly();
 
 const fs = require('fs');
 const path = require('path');
-const test = require('firebase-functions-test')({ projectId: 'petpal-platform', storageBucket: BUCKET });
+const test = require('firebase-functions-test')({ projectId: 'demo-petpal', storageBucket: BUCKET });
 const myFunctions = require('../index.js');
 const accounts = require('../accounts.js');
 const migrate = require('../scripts/phase-c-migrate.js');
@@ -46,7 +47,7 @@ const anonymousFetch = (p, token) => fetch(
 async function main() {
   const root = path.join(__dirname, '..', '..');
   const env = await initializeTestEnvironment({
-    projectId: 'petpal-platform',
+    projectId: 'demo-petpal',
     storage: { rules: fs.readFileSync(path.join(root, 'storage.rules'), 'utf8'), host: '127.0.0.1', port: 9199 },
     firestore: { rules: fs.readFileSync(path.join(root, 'firestore.rules'), 'utf8'), host: '127.0.0.1', port: 8080 },
   });
@@ -247,7 +248,7 @@ async function main() {
     await tokensOf('id_photos/dry1'),
   ]);
   const before2 = await snapshot();
-  const dry = await migrate.run(['--project', 'petpal-platform', '--bucket', BUCKET]);
+  const dry = await migrate.run(['--project', 'demo-petpal', '--bucket', BUCKET]);
   report('dry run: no Firestore or Storage change at all', (await snapshot()) === before2);
   report('dry run: reports expected changes',
     dry.users.toMigrate >= 2 && dry.users.valuesToCopy.email >= 1 && dry.users.valuesKeptFromPrivateDoc.phone >= 1 &&
