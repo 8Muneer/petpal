@@ -142,6 +142,61 @@ The emulator suites run under `firebase emulators:exec --project demo-petpal`.
 local emulators with a `demo-` project id, so tests can't touch production
 and need no Firebase login.
 
+### Administrator integrity
+
+`functions/admins.js` decides who counts as an admin. An **available** admin has:
+
+- a profile with `role: 'admin'` that is not demo data (`isMock`), not being
+  deleted (`accountDeletion: 'pending'`), and not banned or suspended; and
+- a Firebase sign-in that exists and is enabled.
+
+Only available admins count when the app protects the last admin. This applies
+to self-deletion (`deleteAccount` and its hourly retries), demotion
+(`setUserRole`), the operator script `functions/scripts/restore-admin.js`, and
+the audit and no-admin alert written when an admin's sign-in is deleted. An
+admin profile whose sign-in was deleted outside the app, or was disabled, can
+no longer make the last real admin look replaceable.
+
+Every admin-only callable also checks that the **caller's** sign-in exists and
+is enabled. An ID token stays valid for up to an hour after the account is
+deleted or disabled, so the token alone is not enough. Only accounts with an
+active sign-in can be made admins (`target_no_sign_in`). Demoting an orphaned
+admin profile is allowed; its audit entry notes that there was no token to
+update (`claimSkipped: 'no_sign_in'`).
+
+The checks **fail closed**. If Firebase Auth can't be asked, or gives an
+incomplete answer, the change is refused with `admin_check_unavailable` and
+nothing is written. The app tells the user to try again. A non-admin's account
+deletion doesn't need the check and isn't blocked by an Auth outage. The audit
+written after an admin's sign-in is deleted is the one exception: the deletion
+has already happened, so it falls back to counting profiles and records
+`remainingVerifiedWithAuth: false`.
+
+Concurrency: the check reads every admin profile inside the same Firestore
+transaction as the write. Two admins demoting or deleting each other at the
+same moment conflict, so one retries, sees one admin left, and is refused. Auth
+state is read through the Auth API and is **not** part of the transaction. An
+admin's sign-in deleted or disabled in the Firebase console during that short
+window isn't seen. The hourly checks and the no-admin alert cover that case.
+
+Limits of direct Firebase Auth deletion (outside the app):
+
+- Firebase Auth can delete a sign-in directly: the client SDK's
+  `user.delete()`, the Firebase console, or the Admin SDK. No server check runs
+  first, so the last admin's sign-in can be removed this way. The app itself
+  never calls `user.delete()`; account deletion goes through `deleteAccount`.
+  Nothing can block the console or the Admin SDK.
+- After a direct deletion, `onAuthUserDeleted` keeps the admin's profile
+  (`needs_attention`), audits it, and raises the no-admin alert if no available
+  admin is left. Bulk Admin SDK deletions fire no event. The hourly check finds
+  them instead, so the alert can be up to about two hours late.
+- Until it expires (up to one hour), the deleted admin's ID token still passes
+  Firestore and Storage rules that read the profile or the `role` claim. The
+  admin callables refuse it.
+- Recovery: make an existing user admin with `restore-admin.js`. It works by
+  uid and needs an existing sign-in, so it can't revive an orphaned profile.
+  Orphaned and demo admin profiles don't block it.
+
 ## Android release signing
 
 Release builds are signed with the **upload key** from `android/key.properties`
@@ -202,12 +257,25 @@ guards every step.
      extension instance
    - billing
 
-   Expected function version bumps, scheduler run bookkeeping, and the Storage bucket's
-   notification re-registration (when a Storage-triggered function is deployed) are
-   allowed.
-4. Sections the operator's credentials cannot read are recorded as errors and still
-   compared. Billing, App Check and Cloud Run need roles beyond Firebase admin.
-   CI runs the diff rules offline (`scripts/deploy/infra-state.test.mjs`).
+   Allowed for the expected functions only:
+   - version bumps;
+   - the `firebase-functions-hash` label, the source hash the CLI writes on every source
+     deploy (any other label change still stops);
+   - scheduler run bookkeeping;
+   - the Storage bucket's notification re-registration, when a Storage-triggered
+     function is deployed.
+4. Sections that can't be read are recorded as errors and still compared. A disabled
+   API (`SERVICE_DISABLED`, such as Cloud Run, Eventarc, App Check or Cloud Billing on
+   this project) also returns 403, so a 403 is not proof of missing permissions.
+   Every request has a timeout (`INFRA_STATE_TIMEOUT_MS`, default 20 s, 4 attempts).
+   A filtered or stalled endpoint is recorded as `{error: 'timeout'}` instead of
+   hanging, and is reported as a difference. Retake the snapshot from a network that
+   reaches it.
+5. Snapshots record `guardVersion`. Diffing snapshots from different guard versions is
+   refused; retake the "before" snapshot. Version 2 (F-5.1) reports an event function's
+   `retry` only when `failurePolicy.retry` is set. Version 1 reported any
+   `failurePolicy`, including the empty one that means "no retries", as retry on.
+   CI runs the guard tests offline (`scripts/deploy/infra-state.test.mjs`).
 
 Redeploying a scheduled function restarts its "every N" cycle from the deploy time. The
 next run is one interval after the deploy, so one hourly run is skipped. The

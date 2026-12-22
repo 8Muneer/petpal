@@ -15,11 +15,17 @@
 // - Firebase Extensions instances, App Check enforcement, billing linkage
 // A section that can't be read is recorded as {error}, and a change in that error is also reported.
 //
+// Every request has a timeout ($INFRA_STATE_TIMEOUT_MS, default 20 s, retried with back-off): a filtered or
+// stalled endpoint is recorded as {error: 'timeout'} instead of hanging the snapshot (F-5.1).
+//
 // `diff` exits 1 on ANY difference except:
-//   * a new versionId/updateTime/buildId for the functions named in --expect-functions,
+//   * a new versionId/updateTime/buildId, and a new `firebase-functions-hash` label (the source hash the
+//     Firebase CLI stamps on every source deploy), for the functions named in --expect-functions,
 //   * scheduler bookkeeping (next/last run time, user update time) for those functions' jobs,
 //   * a Storage bucket's metadata generation when a Storage-triggered function was deployed
 //     (Cloud Functions re-registers the bucket notification).
+// Snapshots carry `guardVersion`; diffing snapshots taken by different guard versions is refused (F-5.1:
+// version 2 reports `retry` from failurePolicy.retry, version 1 reported any failurePolicy as retry=true).
 // Anything else (an enabled API, an IAM binding, a new service account or key, a changed schedule, a new
 // resource, a billing change) stops the rollout. Firebase CLI dry runs are NOT read-only (firebase-tools 15/16
 // enable the Extensions API during `--dry-run` when firebase-functions >= 5 is used), so take the "before"
@@ -35,6 +41,9 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const REGION = 'us-central1';
+export const GUARD_VERSION = 2;
+const TIMEOUT_MS = Number(process.env.INFRA_STATE_TIMEOUT_MS) || 20_000;
+const timedOut = (e) => e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.cause?.name === 'TimeoutError';
 
 // ── auth ─────────────────────────────────────────────────────────────────────
 async function accessToken() {
@@ -44,23 +53,40 @@ async function accessToken() {
   const refresh = JSON.parse(fs.readFileSync(cfgPath, 'utf8')).tokens?.refresh_token;
   if (!refresh) throw new Error('no credentials: sign in with `firebase login` or set GOOGLE_OAUTH_ACCESS_TOKEN');
   const api = require(path.join(execSync('npm root -g').toString().trim(), 'firebase-tools', 'lib', 'api.js'));
-  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', signal: AbortSignal.timeout(TIMEOUT_MS), headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ client_id: api.clientId(), client_secret: api.clientSecret(), refresh_token: refresh, grant_type: 'refresh_token' }) });
   if (!r.ok) throw new Error(`token exchange failed: HTTP ${r.status}`);
   return (await r.json()).access_token;
 }
 
-let TOKEN; let PROJECT;
-async function get(url) {
-  for (let i = 0; i < 4; i++) {
-    const r = await fetch(url, { headers: { Authorization: `Bearer ${TOKEN}`, 'x-goog-user-project': PROJECT } }).catch((e) => ({ ok: false, status: 0, e }));
-    if (r.status === 429 || r.status >= 500 || r.status === 0) { await new Promise((s) => setTimeout(s, 2000 * (i + 1))); continue; }
-    const j = await r.json().catch(() => ({}));
+/**
+ * GET/POST returning parsed JSON, or {error}. Each attempt (headers AND body) is bounded by timeoutMs;
+ * 429/5xx/network errors/timeouts are retried. After the last attempt: {error:'timeout'} if it timed out,
+ * else {error:'unreachable'}. Never throws.
+ */
+export async function fetchJson(url, { method = 'GET', headers = {}, body, fetchImpl = fetch, timeoutMs = TIMEOUT_MS, attempts = 4, backoffMs = 2000 } = {}) {
+  let last = 'unreachable';
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await new Promise((s) => setTimeout(s, backoffMs * i));
+    let r; let j;
+    try {
+      const signal = AbortSignal.timeout(timeoutMs);
+      r = await fetchImpl(url, { method, headers, body, signal });
+      if (r.status === 429 || r.status >= 500) { last = 'unreachable'; await r.body?.cancel?.().catch(() => {}); continue; }
+      const text = await r.text();
+      try { j = JSON.parse(text); } catch { j = {}; }
+    } catch (e) {
+      last = timedOut(e) ? 'timeout' : 'unreachable';
+      continue;
+    }
     if (!r.ok) return { error: `HTTP ${r.status} ${j.error?.status || ''}`.trim() };
     return j;
   }
-  return { error: 'unreachable' };
+  return { error: last };
 }
+
+let TOKEN; let PROJECT;
+const get = (url) => fetchJson(url, { headers: { Authorization: `Bearer ${TOKEN}`, 'x-goog-user-project': PROJECT } });
 async function list(url, key) {
   let out = []; let page = '';
   do {
@@ -74,16 +100,28 @@ const tail = (name) => String(name || '').split('/').pop();
 const sortBy = (a, k) => (Array.isArray(a) ? [...a].sort((x, y) => String(x[k]).localeCompare(String(y[k]))) : a);
 const map = (a, f) => (Array.isArray(a) ? a.map(f) : a);
 
+/** Sanitized view of one 1st-gen function. retry = failurePolicy.retry is set (an empty failurePolicy means no retries). */
+export function summarizeFunction(f) {
+  return {
+    name: tail(f.name), status: f.status, runtime: f.runtime, entryPoint: f.entryPoint, memory: f.availableMemoryMb, timeout: f.timeout,
+    maxInstances: f.maxInstances, minInstances: f.minInstances, ingress: f.ingressSettings, serviceAccount: f.serviceAccountEmail,
+    trigger: f.httpsTrigger ? { https: f.httpsTrigger.securityLevel || 'default' } : { event: f.eventTrigger?.eventType, resource: f.eventTrigger?.resource, retry: !!f.eventTrigger?.failurePolicy?.retry },
+    envVarNames: Object.keys(f.environmentVariables || {}).sort(), labels: f.labels || {},
+    secrets: (f.secretEnvironmentVariables || []).map((x) => ({ key: x.key, secret: x.secret, version: x.version })),
+    versionId: f.versionId, updateTime: f.updateTime, buildId: f.buildId,
+  };
+}
+
 // ── snapshot ─────────────────────────────────────────────────────────────────
 async function snapshot(project) {
   PROJECT = project; TOKEN = await accessToken();
   const proj = await get(`https://cloudresourcemanager.googleapis.com/v1/projects/${project}`);
   const num = proj.projectNumber;
-  const s = { takenAt: new Date().toISOString(), project, projectNumber: num };
+  const s = { guardVersion: GUARD_VERSION, takenAt: new Date().toISOString(), project, projectNumber: num };
 
-  const pol = await fetch(`https://cloudresourcemanager.googleapis.com/v1/projects/${project}:getIamPolicy`, {
-    method: 'POST', headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, body: '{"options":{"requestedPolicyVersion":3}}' }).then((r) => r.json());
-  s.projectIam = pol.bindings ? sortBy(pol.bindings.map((b) => ({ role: b.role, members: [...b.members].sort(), ...(b.condition ? { condition: b.condition.expression } : {}) })), 'role') : { error: pol.error?.status };
+  const pol = await fetchJson(`https://cloudresourcemanager.googleapis.com/v1/projects/${project}:getIamPolicy`, {
+    method: 'POST', headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, body: '{"options":{"requestedPolicyVersion":3}}' });
+  s.projectIam = pol.bindings ? sortBy(pol.bindings.map((b) => ({ role: b.role, members: [...b.members].sort(), ...(b.condition ? { condition: b.condition.expression } : {}) })), 'role') : { error: pol.error || 'no bindings' };
   s.enabledServices = map(await list(`https://serviceusage.googleapis.com/v1/projects/${num}/services?filter=state:ENABLED&pageSize=200`, 'services'), (x) => tail(x.name));
   if (Array.isArray(s.enabledServices)) s.enabledServices.sort();
 
@@ -97,14 +135,7 @@ async function snapshot(project) {
   }
 
   const fns = await list(`https://cloudfunctions.googleapis.com/v1/projects/${project}/locations/-/functions?pageSize=100`, 'functions');
-  s.functions = map(sortBy(fns, 'name'), (f) => ({
-    name: tail(f.name), status: f.status, runtime: f.runtime, entryPoint: f.entryPoint, memory: f.availableMemoryMb, timeout: f.timeout,
-    maxInstances: f.maxInstances, minInstances: f.minInstances, ingress: f.ingressSettings, serviceAccount: f.serviceAccountEmail,
-    trigger: f.httpsTrigger ? { https: f.httpsTrigger.securityLevel || 'default' } : { event: f.eventTrigger?.eventType, resource: f.eventTrigger?.resource, retry: !!f.eventTrigger?.failurePolicy },
-    envVarNames: Object.keys(f.environmentVariables || {}).sort(), labels: f.labels || {},
-    secrets: (f.secretEnvironmentVariables || []).map((x) => ({ key: x.key, secret: x.secret, version: x.version })),
-    versionId: f.versionId, updateTime: f.updateTime, buildId: f.buildId,
-  }));
+  s.functions = map(sortBy(fns, 'name'), summarizeFunction);
   if (Array.isArray(fns)) {
     s.functionInvokers = {};
     for (const f of fns) if (f.httpsTrigger) {
@@ -157,6 +188,8 @@ async function snapshot(project) {
 
 // ── diff ─────────────────────────────────────────────────────────────────────
 const VOLATILE_FN = ['versionId', 'updateTime', 'buildId'];
+// Source hash the Firebase CLI writes on every source deploy: tolerated only on functions expected to redeploy.
+const SOURCE_HASH_LABEL = 'firebase-functions-hash';
 const VOLATILE_JOB = ['userUpdateTime', 'scheduleTime', 'lastAttemptTime'];
 const STORAGE_EVENT = 'google.storage.object.finalize';
 
@@ -171,6 +204,10 @@ export function diffStates(a, b, expectFunctions = []) {
   const strip = (o, keys) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
   const sections = new Set([...Object.keys(a), ...Object.keys(b)]);
   sections.delete('takenAt');
+  sections.delete('guardVersion');
+  const va = a.guardVersion || 1; const vb = b.guardVersion || 1;
+  if (va !== vb) return [`guardVersion: snapshots taken by guard v${va} and v${vb} can't be compared — retake the "before" snapshot with this guard`];
+  const withoutHash = (f) => ({ ...strip(f, VOLATILE_FN), labels: strip(f.labels || {}, [SOURCE_HASH_LABEL]) });
 
   for (const sec of sections) {
     const x = a[sec]; const y = b[sec];
@@ -178,8 +215,10 @@ export function diffStates(a, b, expectFunctions = []) {
       const A = byName(x); const B = byName(y);
       for (const n of new Set([...Object.keys(A), ...Object.keys(B)])) {
         if (!A[n] || !B[n]) { problems.push(`functions: ${n} ${A[n] ? 'removed' : 'added'}`); continue; }
-        if (!eq(strip(A[n], VOLATILE_FN), strip(B[n], VOLATILE_FN))) problems.push(`functions: ${n} configuration changed`);
         const bumped = VOLATILE_FN.some((k) => A[n][k] !== B[n][k]);
+        // The source-hash label may change only together with an expected redeploy.
+        const comparable = (f) => (expected.has(n) && bumped ? withoutHash(f) : strip(f, VOLATILE_FN));
+        if (!eq(comparable(A[n]), comparable(B[n]))) problems.push(`functions: ${n} configuration changed`);
         if (bumped && !expected.has(n)) problems.push(`functions: ${n} redeployed but not expected`);
         if (!bumped && expected.has(n)) problems.push(`functions: ${n} expected to be redeployed but unchanged`);
       }

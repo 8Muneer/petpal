@@ -1,6 +1,8 @@
-// Offline tests for the infrastructure diff rules (no network, no credentials).
+// Offline tests for the infrastructure guard (no internet, no credentials; the timeout tests use a local
+// HTTP server on 127.0.0.1).
 import assert from 'node:assert/strict';
-import { diffStates } from './infra-state.mjs';
+import http from 'node:http';
+import { diffStates, fetchJson, summarizeFunction, GUARD_VERSION } from './infra-state.mjs';
 
 let n = 0;
 const ok = (name, fn) => { fn(); n++; console.log(`  ok - ${name}`); };
@@ -80,5 +82,83 @@ ok('map key order from the API does not count as a change', () => {
   assert.deepEqual(diffStates(a, b), []);
   b.functions[1].labels = { y: '2', x: 'changed' };
   assert.ok(diffStates(a, b).some((x) => x.includes('triage configuration changed')));
+});
+
+// ── F-5.1 regressions ──────────────────────────────────────────────────────
+const HASH = 'firebase-functions-hash';
+ok('F-5.1: an expected redeploy may change the source-hash label (F-5 step 1 false positive)', () => {
+  const a = clone(base); a.functions[1].labels = { 'deployment-tool': 'cli-firebase', [HASH]: 'aaa' };
+  const b = clone(a); b.functions[1].labels[HASH] = 'bbb'; b.functions[1].versionId = '6';
+  assert.deepEqual(diffStates(a, b, ['triage']), []);
+});
+ok('F-5.1: a source-hash change on a function NOT expected to redeploy is still caught', () => {
+  const a = clone(base); a.functions[1].labels = { [HASH]: 'aaa' };
+  const b = clone(a); b.functions[1].labels[HASH] = 'bbb';
+  assert.ok(diffStates(a, b, []).some((x) => x.includes('triage configuration changed')));
+  // expected, but the deploy didn't happen (no version bump): the label alone may not change either
+  assert.ok(diffStates(a, b, ['triage']).some((x) => x.includes('triage configuration changed')));
+});
+ok('F-5.1: other label changes are caught even on an expected redeploy', () => {
+  const a = clone(base); a.functions[1].labels = { 'deployment-tool': 'cli-firebase', [HASH]: 'aaa' };
+  const b = clone(a); b.functions[1].labels = { 'deployment-tool': 'console', [HASH]: 'bbb' }; b.functions[1].versionId = '6';
+  assert.ok(diffStates(a, b, ['triage']).some((x) => x.includes('triage configuration changed')));
+  const c = clone(a); c.functions[1].labels = { ...a.functions[1].labels, [HASH]: 'bbb', extra: '1' }; c.functions[1].versionId = '6';
+  assert.ok(diffStates(a, c, ['triage']).some((x) => x.includes('triage configuration changed')));
+});
+ok('F-5.1: retry is reported from failurePolicy.retry (an empty failurePolicy = retries off)', () => {
+  const ev = (failurePolicy) => summarizeFunction({ name: 'projects/p/locations/l/functions/f', eventTrigger: { eventType: 'e', resource: 'r', ...(failurePolicy === undefined ? {} : { failurePolicy }) } });
+  assert.equal(ev({}).trigger.retry, false, 'live production shape: failurePolicy {}');
+  assert.equal(ev(undefined).trigger.retry, false);
+  assert.equal(ev({ retry: {} }).trigger.retry, true);
+  assert.deepEqual(summarizeFunction({ name: 'x/h', httpsTrigger: {} }).trigger, { https: 'default' });
+});
+ok('F-5.1: summarizeFunction records names only, never env values', () => {
+  const s = summarizeFunction({ name: 'x/f', httpsTrigger: {}, environmentVariables: { GEMINI_KEY: 'secret-value' } });
+  assert.deepEqual(s.envVarNames, ['GEMINI_KEY']);
+  assert.ok(!JSON.stringify(s).includes('secret-value'));
+});
+ok('F-5.1: snapshots from different guard versions are refused, not silently compared', () => {
+  const a = clone(base); const b = clone(base); b.guardVersion = GUARD_VERSION;
+  const p = diffStates(a, b);
+  assert.equal(p.length, 1); assert.ok(p[0].startsWith('guardVersion:'));
+  a.guardVersion = GUARD_VERSION;
+  assert.deepEqual(diffStates(a, b), []);
+});
+
+async function withServer(handler, fn) {
+  const srv = http.createServer(handler);
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try { return await fn(`http://127.0.0.1:${srv.address().port}`); } finally { srv.closeAllConnections?.(); await new Promise((r) => srv.close(r)); }
+}
+const okAsync = async (name, fn) => { await fn(); n++; console.log(`  ok - ${name}`); };
+const fast = { timeoutMs: 300, attempts: 2, backoffMs: 10 };
+
+await okAsync('F-5.1: an endpoint that never answers yields {error:"timeout"} instead of hanging', async () => {
+  let hits = 0;
+  await withServer(() => { hits++; /* never respond */ }, async (url) => {
+    const t0 = Date.now();
+    assert.deepEqual(await fetchJson(url, fast), { error: 'timeout' });
+    assert.ok(Date.now() - t0 < 3000, 'bounded');
+    assert.equal(hits, 2, 'retried');
+  });
+});
+await okAsync('F-5.1: a body that stalls after the headers also times out', async () => {
+  await withServer((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.write('{"a":'); }, async (url) => {
+    assert.deepEqual(await fetchJson(url, fast), { error: 'timeout' });
+  });
+});
+await okAsync('F-5.1: a transient 503 then success is retried; 4xx is returned at once', async () => {
+  let i = 0;
+  await withServer((req, res) => { i++; if (i === 1) { res.writeHead(503); res.end(); } else { res.writeHead(200); res.end('{"ok":1}'); } }, async (url) => {
+    assert.deepEqual(await fetchJson(url, fast), { ok: 1 });
+  });
+  await withServer((req, res) => { res.writeHead(403); res.end('{"error":{"status":"PERMISSION_DENIED"}}'); }, async (url) => {
+    assert.deepEqual(await fetchJson(url, fast), { error: 'HTTP 403 PERMISSION_DENIED' });
+  });
+});
+await okAsync('F-5.1: a refused connection is "unreachable", not "timeout"', async () => {
+  const srv = http.createServer(); await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port; await new Promise((r) => srv.close(r));
+  assert.deepEqual(await fetchJson(`http://127.0.0.1:${port}`, fast), { error: 'unreachable' });
 });
 console.log(`${n} passed, 0 failed`);
