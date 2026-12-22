@@ -7,10 +7,22 @@ service cloud.firestore {
     // Phase D review: an admin profile that is itself restricted (only
     // possible through legacy data — setUserRestriction refuses admins) has
     // no admin powers. Same cached document read as before.
+    // Admin-session revocation: an ID token stays valid for up to an hour after
+    // the account is deleted or disabled, and rules don't check that. Cloud
+    // Functions write admin_revocations/{uid}.revokedAtSeconds when an admin's
+    // sign-in is deleted or disabled. Tokens from a sign-in at or before that
+    // time lose admin powers at once; a new sign-in after re-enabling restores
+    // them. One extra document read, only where admin powers are checked.
+    function adminSessionValid() {
+      return !exists(/databases/$(database)/documents/admin_revocations/$(request.auth.uid)) ||
+        request.auth.token.auth_time >
+          get(/databases/$(database)/documents/admin_revocations/$(request.auth.uid)).data.revokedAtSeconds;
+    }
     function isAdmin() {
       return request.auth != null &&
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' &&
-        !restricted(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
+        !restricted(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) &&
+        adminSessionValid();
     }
 
     // The booking's effective end date: endDate for sitting bookings, requestedDate
@@ -511,6 +523,12 @@ service cloud.firestore {
           get(/databases/$(database)/documents/service_requests/$(requestId)).data.ownerUid == request.auth.uid;
         allow delete: if false;
       }
+    }
+
+    // Admin-session revocation markers: written by Cloud Functions only, never
+    // readable or writable by any client (rules read them through get()).
+    match /admin_revocations/{uid} {
+      allow read, write: if false;
     }
 
     // ── collection-group rule for private account docs: admin user directory ──

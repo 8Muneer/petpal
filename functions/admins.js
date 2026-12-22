@@ -115,7 +115,80 @@ async function requireAdminCaller(uid, { message = 'Admins only.', profile } = {
   return data;
 }
 
+// ── Admin-session revocation (proposal) ──────────────────────────────────────
+// Rules can't see that a sign-in was deleted or disabled: the ID token stays
+// valid for up to an hour. admin_revocations/{uid} tells the rules to refuse
+// admin powers to tokens from a sign-in at or before revokedAtSeconds
+// (firestore.rules adminSessionValid, storage.crossservice.rules
+// adminProfileCurrent). Clients can't read or write these documents.
+
+const REVOKED_STATES = ['disabled', 'missing'];
+
+/**
+ * Revokes [uid]'s admin sessions now: writes the marker and, if the sign-in
+ * still exists, revokes its refresh tokens so no new ID token can be minted
+ * from an old session. Idempotent; never lowers an existing revocation time.
+ */
+async function revokeAdminSessions(uid, { reason, state = 'revoked', now = Date.now() } = {}) {
+  const ref = fb.db().collection('admin_revocations').doc(uid);
+  const seconds = Math.floor(now / 1000);
+  await fb.db().runTransaction(async (tx) => {
+    const cur = (await tx.get(ref)).data();
+    tx.set(ref, {
+      revokedAtSeconds: Math.max(seconds, (cur && cur.revokedAtSeconds) || 0),
+      state, reason: reason || null, updatedAt: fb.Timestamp.fromMillis(now),
+    });
+  });
+  try {
+    await fb.auth().revokeRefreshTokens(uid);
+  } catch (err) {
+    if (err.code !== 'auth/user-not-found') throw err;
+  }
+  return seconds;
+}
+
+/**
+ * Hourly: compares every non-demo admin profile with its sign-in. An admin
+ * whose sign-in became disabled or missing since the last look gets a
+ * revocation (a disabled account can't sign in, so its newest possible token
+ * predates "now"). When the sign-in is active again the marker is only
+ * relabelled: the next real sign-in (auth_time > revokedAtSeconds) restores
+ * admin powers. If Auth can't be asked, nothing is written (revocation never
+ * grants anything, so skipping is safe; the next run retries).
+ */
+async function sweepAdminSessions(now = Date.now()) {
+  const out = { checked: 0, revoked: 0, reactivated: 0, skipped: false };
+  const docs = (await fb.db().collection('users').where('role', '==', 'admin').get()).docs
+    .filter((d) => (d.data() || {}).isMock !== true);
+  if (docs.length === 0) return out;
+  let states;
+  try {
+    states = await signInStates(docs.map((d) => d.id));
+  } catch (_) {
+    out.skipped = true;
+    return out;
+  }
+  for (const d of docs) {
+    out.checked++;
+    const state = states.get(d.id);
+    const ref = fb.db().collection('admin_revocations').doc(d.id);
+    const cur = (await ref.get()).data();
+    if (REVOKED_STATES.includes(state)) {
+      if (!cur || !REVOKED_STATES.includes(cur.state)) {
+        await revokeAdminSessions(d.id, { reason: `sign_in_${state}`, state, now });
+        out.revoked++;
+      }
+    } else if (cur && REVOKED_STATES.includes(cur.state)) {
+      await ref.update({ state: 'active', updatedAt: fb.Timestamp.fromMillis(now) });
+      out.reactivated++;
+    }
+  }
+  return out;
+}
+
 module.exports = {
+  revokeAdminSessions,
+  sweepAdminSessions,
   adminProfileEligible,
   signInStates,
   availableAdmins,

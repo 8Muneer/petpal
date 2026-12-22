@@ -12,7 +12,7 @@
     "test:rules": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth \"node functions/test/firestore-rules.test.mjs\"",
     "test:storage": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only storage \"node functions/test/storage-rules.test.mjs\"",
     "test:functions": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth \"node functions/test/cloud-functions.test.js\"",
-    "test": "npm run test:deps && npm run test:guard && npm run test:modular && npm run test:rules && npm run test:storage && npm run test:flow && npm run test:phasea && npm run test:functions && npm run test:phaseb && npm run test:phaseb-final && npm run test:phasec && npm run test:phasec-rollout && npm run test:phased-rules && npm run test:phased && npm run test:phased-review-rules && npm run test:phased-review && npm run test:f3 && npm run test:f4 && npm run test:f51",
+    "test": "npm run test:deps && npm run test:guard && npm run test:modular && npm run test:rules && npm run test:storage && npm run test:flow && npm run test:phasea && npm run test:functions && npm run test:phaseb && npm run test:phaseb-final && npm run test:phasec && npm run test:phasec-rollout && npm run test:phased-rules && npm run test:phased && npm run test:phased-review-rules && npm run test:phased-review && npm run test:f3 && npm run test:f4 && npm run test:f51 && npm run test:revocation-rules && npm run test:revocation",
     "test:flow": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth,storage \"node functions/test/verification-flow.test.mjs\"",
     "test:phasea": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth,storage \"node functions/test/phase-a-security.test.mjs\"",
     "test:phaseb": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth \"node functions/test/phase-b-protections.test.js\"",
@@ -25,6 +25,8 @@
     "test:f3": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth,storage \"node functions/test/phase-f3-idempotency.test.js\"",
     "test:f4": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth,storage \"node functions/test/phase-f4-account-deletion.test.js\"",
     "test:f51": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth,storage \"node functions/test/phase-f51-admin-integrity.test.js\"",
+    "test:revocation-rules": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth,storage \"node functions/test/admin-revocation-rules.test.mjs\"",
+    "test:revocation": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth,storage \"node functions/test/admin-revocation.test.js\"",
     "test:phased-review-rules": "cd .. && node functions/scripts/with-java21.cjs firebase emulators:exec --project demo-petpal --only firestore,auth,storage \"node functions/test/phase-d-review-rules.test.mjs\""
   },
   "engines": {

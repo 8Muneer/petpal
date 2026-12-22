@@ -42,6 +42,16 @@ service firebase.storage {
         (firestore.get(path).data.get('suspendedUntil', null) != null &&
          firestore.get(path).data.suspendedUntil <= request.time);
     }
+    // The role claim stays on an ID token for up to an hour after the admin is
+    // demoted, deleted or disabled. The profile must still say admin, and the
+    // session must not be revoked (admin_revocations, see firestore.rules).
+    function adminProfileCurrent() {
+      let user = /databases/(default)/documents/users/$(request.auth.uid);
+      let revocation = /databases/(default)/documents/admin_revocations/$(request.auth.uid);
+      return firestore.exists(user) && firestore.get(user).data.get('role', '') == 'admin' &&
+        (!firestore.exists(revocation) ||
+         request.auth.token.auth_time > firestore.get(revocation).data.revokedAtSeconds);
+    }
     // Deletes (request.resource == null) stay allowed: a restricted user may
     // remove their own files.
     function notRestricted() {
@@ -121,7 +131,7 @@ service firebase.storage {
     // client's own routing as the enforcement layer for a write rule.
     match /poi_images/{allPaths=**} {
       allow read:  if request.auth != null;
-      allow write: if request.auth != null && request.auth.token.role == 'admin' && isValidImage() && notRestricted();
+      allow write: if request.auth != null && request.auth.token.role == 'admin' && adminProfileCurrent() && isValidImage() && notRestricted();
     }
   }
 }
