@@ -90,6 +90,8 @@ async function main() {
 
   // Admins view through getVerificationImage (Admin SDK: no token created).
   const viewImage = test.wrap(myFunctions.getVerificationImage);
+  // F-5.1: an admin caller needs an existing, enabled Firebase sign-in.
+  await fb.auth().createUser({ uid: 'admin1' }).catch((e) => { if (e.code !== 'auth/uid-already-exists') throw e; });
   await db().doc('users/admin1').set({ role: 'admin', name: 'Admin' });
   await db().doc('users/mallory').set({ role: 'petOwner', name: 'M' });
   await db().doc('users/provX').set({ role: 'serviceProvider', name: 'P' });

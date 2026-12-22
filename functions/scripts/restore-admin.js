@@ -79,6 +79,9 @@ async function run(argv = process.argv.slice(2)) {
   const db = fb.db();
   const result = { mode: args.apply ? 'APPLY' : 'DRY RUN', realAdmins: 0, eligible: false, changed: false, refusal: null };
 
+  // F-5.1: AVAILABLE admins (eligible profile + existing, enabled sign-in),
+  // so admin profiles whose sign-in was deleted don't block a restore.
+  // Throws (refuses) if Auth can't be asked.
   result.realAdmins = await accounts.countRealAdmins();
   let authUser = null;
   try { authUser = await fb.auth().getUser(args.uid); } catch (e) { if (e.code !== 'auth/user-not-found') throw e; }

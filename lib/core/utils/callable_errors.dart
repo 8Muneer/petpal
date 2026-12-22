@@ -36,6 +36,16 @@ String callableErrorMessage(
       return 'מטעמי אבטחה יש להזין שוב את הסיסמה לפני מחיקת החשבון.';
     case 'last_admin':
       return 'לא ניתן למחוק את החשבון של המנהל/ת האחרון/ה. יש למנות מנהל/ת נוסף/ת קודם.';
+    // F-5.1: demoting the last admin who can still sign in.
+    case 'last_admin_role':
+      return 'לא ניתן להסיר את הרשאות המנהל/ת האחרון/ה. יש למנות מנהל/ת נוסף/ת קודם.';
+    // F-5.1: the server couldn't verify administrator accounts right now;
+    // nothing was changed.
+    case 'admin_check_unavailable':
+      return 'לא ניתן לאמת כרגע את חשבונות המנהלים. לא בוצע שינוי — נסה/י שוב בעוד מספר דקות.';
+    // F-5.1: only an account with an active sign-in can be made an admin.
+    case 'target_no_sign_in':
+      return 'לא ניתן למנות חשבון זה למנהל/ת — אין לו התחברות פעילה.';
     case 'deletion_in_progress':
       return 'מחיקת החשבון כבר מתבצעת. המתן/י מספר דקות.';
     case 'deletion_incomplete':

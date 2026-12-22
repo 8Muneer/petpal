@@ -9,6 +9,7 @@ const images = require('./images');
 const crypto = require('crypto');
 const accounts = require('./accounts');
 const trust = require('./trust');
+const adminGuard = require('./admins');
 const moderation = require('./moderation');
 const events = require('./events');
 const idem = require('./idempotency');
@@ -1240,10 +1241,8 @@ exports.triageReport = functions
   // Admin-only — mirrors the moderation queue's own access control.
   const callerSnap = await fb.db()
     .collection('users').doc(context.auth.uid).get();
-  if (callerSnap.data()?.role !== 'admin' || trust.restrictionState(callerSnap.data()).restricted) {
-    throw new functions.https.HttpsError(
-      'permission-denied', 'Only an admin can triage reports.');
-  }
+  // F-5.1: profile + existing, enabled sign-in (fails closed).
+  await adminGuard.requireAdminCaller(context.auth.uid, { message: 'Only an admin can triage reports.', profile: callerSnap.data() || null });
 
   const type = (data && data.type) ? String(data.type) : '';
   const reason = (data && data.reason) ? String(data.reason) : '';
@@ -1357,6 +1356,22 @@ ${hasContent ? 'התבסס בעיקר על התוכן שדווח עצמו, ול�
 
 const ASSIGNABLE_ROLES = ['petOwner', 'serviceProvider', 'admin'];
 
+/**
+ * Mirrors the role onto the custom claims. F-5.1: a profile without a
+ * Firebase sign-in (orphaned admin profile) has no token to update, so the
+ * claim is skipped ('no_sign_in') instead of failing after the role change
+ * was committed. Any other Auth error still throws.
+ */
+async function mergeRoleClaim(targetUid, role) {
+  try {
+    await trust.mergeClaims(targetUid, { role });
+    return 'set';
+  } catch (err) {
+    if (err && err.code === 'auth/user-not-found') return 'no_sign_in';
+    throw err;
+  }
+}
+
 exports.setUserRole = functions
   .runWith({ maxInstances: 5 })
   .https.onCall(async (data, context) => {
@@ -1373,6 +1388,27 @@ exports.setUserRole = functions
       'invalid-argument',
       'targetUid and a valid newRole are required.'
     );
+  }
+
+  // F-5.1: the caller's sign-in must still exist and be enabled (an ID token
+  // outlives a deleted/disabled account by up to an hour). Fails closed. The
+  // profile part is checked again inside the transaction below.
+  await adminGuard.requireAdminCaller(context.auth.uid, { message: 'Only an admin can change a user\'s role.' });
+  // F-5.1: never create an admin who can't sign in (that is how unusable
+  // admin profiles arise). Fails closed if Auth can't be asked. A missing
+  // profile is left to the transaction below, which answers not-found.
+  if (newRole === 'admin' && (await fb.db().collection('users').doc(targetUid).get()).exists) {
+    let state;
+    try {
+      state = (await adminGuard.signInStates([targetUid])).get(targetUid);
+    } catch (_) {
+      throw new functions.https.HttpsError(
+        'unavailable', 'Could not verify the account. Try again.', { reason: 'admin_check_unavailable' });
+    }
+    if (state !== 'active') {
+      throw new functions.https.HttpsError(
+        'failed-precondition', 'Only an account with an active sign-in can be made an admin.', { reason: 'target_no_sign_in' });
+    }
   }
 
   const db = fb.db();
@@ -1403,18 +1439,24 @@ exports.setUserRole = functions
     }
 
     // Demoting the last admin would lock everyone out of admin tooling —
-    // including the ability to promote a new admin back in. Only real admins
-    // count: seeded mock admin docs (seedMockAdmins) have no Auth account, so
-    // they can't sign in and must not make the last real admin look redundant.
+    // including the ability to promote a new admin back in. Only AVAILABLE
+    // admins count (F-5.1, admins.js): not demo data (seedMockAdmins docs have
+    // no sign-in), not mid-deletion, not restricted, and with an existing,
+    // enabled Firebase sign-in — an admin profile whose sign-in was deleted
+    // can't make the last real admin look redundant. Same rule as deleteAccount.
     if (prev === 'admin' && newRole !== 'admin') {
-      const admins = await tx.get(db.collection('users').where('role', '==', 'admin'));
-      // Same rule as deleteAccount (accounts.isLastRealAdmin): another real
-      // admin — not mock, not mid-deletion — must remain after this change.
-      if (accounts.isLastRealAdmin(admins.docs, targetUid)) {
-        throw new functions.https.HttpsError(
-          'failed-precondition',
-          'Cannot remove the last remaining admin.'
-        );
+      try {
+        await adminGuard.assertNotLastAdmin(tx, targetUid);
+      } catch (err) {
+        if (err.code === 'last_admin') {
+          throw new functions.https.HttpsError(
+            'failed-precondition', 'Cannot remove the last remaining admin.', { reason: 'last_admin_role' });
+        }
+        if (err.code === 'admin_check_unavailable') {
+          throw new functions.https.HttpsError(
+            'unavailable', 'Could not verify the remaining administrators. Try again.', { reason: 'admin_check_unavailable' });
+        }
+        throw err;
       }
     }
 
@@ -1427,7 +1469,7 @@ exports.setUserRole = functions
     // is what lets the very first bootstrapped admin (role: 'admin' already
     // set by hand in Firestore/console, but never granted the claim) pick up
     // `request.auth.token.role` by calling this once on themselves.
-    await trust.mergeClaims(targetUid, { role: newRole });
+    await mergeRoleClaim(targetUid, newRole);
     return { success: true, unchanged: true };
   }
 
@@ -1437,7 +1479,7 @@ exports.setUserRole = functions
   // takes effect on the target's NEXT ID token refresh (new sign-in, or an
   // explicit getIdToken(true)) — Firebase Auth doesn't push claim changes to
   // already-issued tokens.
-  await trust.mergeClaims(targetUid, { role: newRole });
+  const claim = await mergeRoleClaim(targetUid, newRole);
 
   await db.collection('admin_audit').add({
     actorUid: context.auth.uid,
@@ -1446,6 +1488,9 @@ exports.setUserRole = functions
     targetName: targetSnap.data()?.name || null,
     previousRole,
     newRole,
+    // F-5.1: 'no_sign_in' when the target has no Firebase account (e.g. an
+    // orphaned admin profile being demoted) — there is no token to update.
+    ...(claim === 'no_sign_in' ? { claimSkipped: 'no_sign_in' } : {}),
     createdAt: fb.FieldValue.serverTimestamp(),
   });
 
@@ -1481,12 +1526,8 @@ exports.seedMockAdmins = functions
   // user could write role:'admin' docs with arbitrary content.
   const db = fb.db();
   const callerSnap = await db.collection('users').doc(context.auth.uid).get();
-  if (callerSnap.data()?.role !== 'admin' || trust.restrictionState(callerSnap.data()).restricted) {
-    throw new functions.https.HttpsError(
-      'permission-denied',
-      'Only an admin can seed demo data.'
-    );
-  }
+  // F-5.1: profile + existing, enabled sign-in (fails closed).
+  await adminGuard.requireAdminCaller(context.auth.uid, { message: 'Only an admin can seed demo data.', profile: callerSnap.data() || null });
 
   const admins = data && Array.isArray(data.admins) ? data.admins : [];
   if (admins.length === 0 || admins.length > 10) {
@@ -1553,6 +1594,12 @@ exports.deleteAccount = functions
       if (err.code === 'in_progress') {
         throw new functions.https.HttpsError(
           'failed-precondition', 'Account deletion is already in progress.', { reason: 'deletion_in_progress' });
+      }
+      if (err.code === 'admin_check_unavailable') {
+        // F-5.1: an admin's deletion needs the remaining admins verified with
+        // Auth; nothing was deleted. Retry later.
+        throw new functions.https.HttpsError(
+          'unavailable', 'Could not verify the remaining administrators. Try again.', { reason: 'admin_check_unavailable' });
       }
       console.error('[deleteAccount] failed:', protections.sanitize(err));
       throw new functions.https.HttpsError(

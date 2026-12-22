@@ -27,6 +27,7 @@
 
 const fb = require('./firebase');
 const protections = require('./protections');
+const admins = require('./admins');
 
 const DELETED_NAME = 'משתמש שנמחק';
 /** A sign-in this recent is required to delete an account (checked server-side). */
@@ -100,16 +101,22 @@ async function deleteFolder(prefix) {
   await bucket().deleteFiles({ prefix: prefix.endsWith('/') ? prefix : `${prefix}/`, force: true });
 }
 
-/** A real admin: not seeded demo data, and not in the middle of deleting their account. */
+/**
+ * Profile-level only: an admin profile that is not demo data, not being
+ * deleted and not restricted. NOT enough to count as an available admin —
+ * decisions use admins.assertNotLastAdmin, which also requires an existing,
+ * enabled Firebase sign-in (F-5.1).
+ */
 function isRealAdmin(doc) {
-  const data = doc.data() || {};
-  return data.role === 'admin' && data.isMock !== true && data.accountDeletion !== 'pending';
+  return admins.adminProfileEligible(doc.data() || {});
 }
 
 /**
- * True if no real admin other than [uid] would remain. Counting "the others"
- * (rather than "real admins including me") keeps the answer right even when
- * [uid] itself is excluded, e.g. on a retry after its deletion was claimed.
+ * Profile-level only (see isRealAdmin): true if no other eligible admin
+ * profile exists. Counting "the others" keeps the answer right on a retry
+ * after [uid]'s own deletion was claimed. Kept for scripts/tests; the
+ * last-admin decisions in deleteAccount and setUserRole use
+ * admins.assertNotLastAdmin.
  */
 function isLastRealAdmin(adminDocs, uid) {
   return !adminDocs.some((d) => d.id !== uid && isRealAdmin(d));
@@ -126,12 +133,10 @@ async function claimDeletion(uid, now) {
   await db().runTransaction(async (tx) => {
     const userSnap = await tx.get(userRef);
     if (userSnap.exists && userSnap.data().role === 'admin' && userSnap.data().isMock !== true) {
-      const admins = await tx.get(db().collection('users').where('role', '==', 'admin'));
-      if (isLastRealAdmin(admins.docs, uid)) {
-        const err = new Error('last admin');
-        err.code = 'last_admin';
-        throw err;
-      }
+      // F-5.1: another AVAILABLE admin (eligible profile + existing, enabled
+      // sign-in) must remain. Throws 'last_admin', or 'admin_check_unavailable'
+      // when Auth can't be asked (nothing is written; the caller retries).
+      await admins.assertNotLastAdmin(tx, uid, now);
     }
     const jobSnap = await tx.get(jobRef);
     const job = jobSnap.exists ? jobSnap.data() : null;
@@ -541,10 +546,12 @@ async function handleAuthUserDeleted(uid, now = Date.now()) {
   return outcome;
 }
 
-/** Number of real admins (see isRealAdmin). */
+/**
+ * Number of AVAILABLE admins (F-5.1: eligible profile + existing, enabled
+ * sign-in). Throws 'admin_check_unavailable' if Auth can't be asked.
+ */
 async function countRealAdmins() {
-  const admins = await db().collection('users').where('role', '==', 'admin').get();
-  return admins.docs.filter((doc) => isRealAdmin(doc)).length;
+  return admins.countAvailableAdmins();
 }
 
 /**
@@ -555,12 +562,21 @@ async function countRealAdmins() {
  */
 async function reportAdminAuthDeletion(uid, now = Date.now()) {
   try {
-    const admins = await db().collection('users').where('role', '==', 'admin').get();
-    const remaining = admins.docs.filter((doc) => doc.id !== uid && isRealAdmin(doc)).length;
+    const adminDocs = (await db().collection('users').where('role', '==', 'admin').get()).docs;
+    // F-5.1: remaining = available admins (sign-in exists and is enabled).
+    // If Auth can't be asked, fall back to eligible profiles and record that;
+    // the report itself must never fail because of it.
+    let remaining; let authVerified = true;
+    try {
+      remaining = (await admins.availableAdmins(adminDocs, { excludeUid: uid, now })).length;
+    } catch (_) {
+      authVerified = false;
+      remaining = adminDocs.filter((doc) => doc.id !== uid && isRealAdmin(doc)).length;
+    }
     // F-3: one audit entry per deleted admin sign-in, however often the
     // event is delivered (uids are never reused).
     await db().collection('admin_audit').doc(`admin_signin_deleted_${uid}`).create({
-      action: 'admin_signin_deleted', targetUid: uid, remainingRealAdmins: remaining,
+      action: 'admin_signin_deleted', targetUid: uid, remainingRealAdmins: remaining, remainingVerifiedWithAuth: authVerified,
       createdAt: fb.Timestamp.fromMillis(now),
     }).catch((e) => { if (e.code !== 6 && e.code !== 'already-exists') throw e; });
     if (remaining === 0) {

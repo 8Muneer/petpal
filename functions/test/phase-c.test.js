@@ -291,6 +291,8 @@ async function main() {
     !(await d.doc('users/dan/private/account').get()).data().fcmTokens.includes('deadTok'));
 
   // ── Mock admin seeding writes private details privately ───────────────────
+  // F-5.1: an admin caller needs an existing, enabled Firebase sign-in.
+  await fb.auth().createUser({ uid: 'seeder' }).catch((e) => { if (e.code !== 'auth/uid-already-exists') throw e; });
   await d.doc('users/seeder').set({ role: 'admin', name: 'Seeder' });
   await test.wrap(myFunctions.seedMockAdmins)({ admins: [{ name: 'M', phone: '050' }] }, freshCtx('seeder'));
   const pub = (await d.doc('users/seed_admin_0').get()).data();

@@ -145,6 +145,8 @@ async function main() {
   const autoMatch = test.wrap(myFunctions.onLostFoundCreate);
   const runAuto = async (id, data) =>
     autoMatch(test.firestore.makeDocumentSnapshot(data, `lost_found_posts/${id}`), { params: { docId: id } });
+  // F-5.1: an admin caller needs an existing, enabled Firebase sign-in.
+  await fb.auth().createUser({ uid: 'adminF' }).catch((e) => { if (e.code !== 'auth/uid-already-exists') throw e; });
   await db().collection('users').doc('adminF').set({ role: 'admin', name: 'Admin' });
 
   // ── 1. Default budget ─────────────────────────────────────────────────────

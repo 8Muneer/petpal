@@ -92,6 +92,8 @@ async function main() {
   const post = (reporterUid, type, image, extra = {}) => ({
     reporterUid, type, species: 'dog', status: 'active', imageUrl: image, createdAt: now, ...extra,
   });
+  // F-5.1: an admin caller needs an existing, enabled Firebase sign-in.
+  await fb.auth().createUser({ uid: 'adminB' }).catch((e) => { if (e.code !== 'auth/uid-already-exists') throw e; });
   await db.collection('users').doc('adminB').set({ role: 'admin', name: 'Admin' });
   await db.collection('lost_found_posts').doc('lostA').set(post('alice', 'lost', img('lost_found/alice/lostA')));
   await db.collection('lost_found_posts').doc('foundB').set(post('bob', 'found', img('lost_found/bob/foundB')));

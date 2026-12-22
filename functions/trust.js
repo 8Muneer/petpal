@@ -363,13 +363,13 @@ function cleanNote(note) {
   return t || null;
 }
 
-/** Admin check inside a transaction-free read (callers verify again where it matters). */
+/**
+ * Admin check for callables (callers verify again inside their transactions
+ * where it matters). F-5.1: the caller's Firebase sign-in must also still
+ * exist and be enabled (admins.requireAdminCaller); fails closed.
+ */
 async function requireAdmin(uid) {
-  const data = await profileOf(uid);
-  if (!data || data.role !== 'admin' || restrictionState(data).restricted) {
-    throw httpsError('permission-denied', 'Admins only.');
-  }
-  return data;
+  return require('./admins').requireAdminCaller(uid);
 }
 
 /**
@@ -527,6 +527,7 @@ async function reviewVerification({ actorUid, requestId, targetUid, decision, no
 }
 
 module.exports = {
+  httpsError,
   RESTRICTION_FIELDS,
   PERMANENT_UNTIL_SECONDS,
   MAX_SUSPENSION_DAYS,

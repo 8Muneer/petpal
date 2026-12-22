@@ -88,5 +88,31 @@ void main() {
             isNot(contains('server message')));
       }
     });
+
+    test('F-5.1: an admin-check outage is not reported as a network problem',
+        () {
+      final msg =
+          callableErrorMessage(_err('unavailable', 'admin_check_unavailable'));
+      expect(msg, contains('המנהלים'));
+      expect(msg, contains('לא בוצע שינוי'));
+      expect(msg, isNot(contains('חיבור')));
+    });
+
+    test('F-5.1: demoting the last admin has its own message', () {
+      final msg =
+          callableErrorMessage(_err('failed-precondition', 'last_admin_role'));
+      expect(msg, contains('האחרון'));
+      expect(
+          msg,
+          isNot(equals(callableErrorMessage(
+              _err('failed-precondition', 'last_admin')))));
+    });
+
+    test('F-5.1: promoting an account without a sign-in is explained', () {
+      expect(
+          callableErrorMessage(
+              _err('failed-precondition', 'target_no_sign_in')),
+          contains('התחברות פעילה'));
+    });
   });
 }
