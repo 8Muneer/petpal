@@ -186,16 +186,64 @@ Limits of direct Firebase Auth deletion (outside the app):
   first, so the last admin's sign-in can be removed this way. The app itself
   never calls `user.delete()`; account deletion goes through `deleteAccount`.
   Nothing can block the console or the Admin SDK.
-- After a direct deletion, `onAuthUserDeleted` keeps the admin's profile
-  (`needs_attention`), audits it, and raises the no-admin alert if no available
-  admin is left. Bulk Admin SDK deletions fire no event. The hourly check finds
-  them instead, so the alert can be up to about two hours late.
-- Until it expires (up to one hour), the deleted admin's ID token still passes
-  Firestore and Storage rules that read the profile or the `role` claim. The
-  admin callables refuse it.
-- Recovery: make an existing user admin with `restore-admin.js`. It works by
-  uid and needs an existing sign-in, so it can't revive an orphaned profile.
-  Orphaned and demo admin profiles don't block it.
+- After a single deletion, `onAuthUserDeleted` audits it
+  (`admin_signin_deleted`), raises the no-admin alert if no available admin is
+  left, and then removes the account's data, including the profile.
+- Bulk Admin SDK deletions (`deleteUsers`) fire no event. The hourly check
+  finds the profile: `orphan_suspected` within about an hour, `orphan_reported`
+  an hour later. **In report-only mode it doesn't audit or alert**; only with
+  orphan clean-up enabled is the profile held (`needs_attention`) and the
+  audit and alert path run.
+- Remaining ID tokens: up to an hour after a deletion or a disable. The admin
+  callables refuse them. Firestore rules (`isAdmin()` reads the profile) and
+  Storage rules (the `role` claim) don't:
+  - a deleted admin loses Firestore access once the profile is removed
+    (seconds after a single deletion);
+  - a disabled admin, or one removed by bulk deletion, keeps it until the
+    token expires.
+  A tested mitigation is prepared but not deployed (admin-session revocation;
+  see the F-5.1 review).
+- Removing an admin's access in an emergency: demote them with `setUserRole`
+  (takes effect in Firestore at once; the Storage `role` claim lasts until the
+  token expires). Disabling them in the console leaves up to an hour of rule
+  access.
+
+### Administrator recovery procedure
+
+Use this when no available admin is left (the `system/alerts.noAdmin` alert, or
+the check below shows 0), or when an admin must be added and nobody available
+can do it in the app. It changes production data, so the project owner must
+approve each use explicitly.
+
+1. **Owner approval, in writing.** Record who will get admin rights, why, the
+   account's uid, and the date. Keep it with the owner's records, not in this
+   public repository.
+2. **Verify the person, not the address.** The owner confirms the person's
+   identity through a channel already known to the owner (in person, or a call
+   to a number on record). The person then signs in to the app with their own,
+   current account. The owner confirms in the Firebase console that the
+   account's last sign-in happened just now and that its email is verified.
+3. **Never** restore by searching for an email address, never revive an
+   orphaned admin profile's uid, and never grant admin rights to an account
+   just because it uses a former admin's email. Accounts get re-registered:
+   one orphan's old address now belongs to a different person's
+   service-provider account. A former admin who comes back gets admin rights on
+   their *current* account, through this procedure.
+4. **Dry run**:
+   `node functions/scripts/restore-admin.js --project petpal-platform --uid <uid>`.
+   Continue only if `eligible` is `true` and `refusal` is `null`. The script
+   requires an existing, enabled, non-demo, unrestricted account with a
+   verified email. `realAdmins` must be `0`; otherwise an available admin
+   should do it in the app.
+5. **Apply** with the account's email as a second, independent check (compared,
+   never printed): add `--email <address> --apply`. This sets the role and the
+   claim, clears the no-admin alert, and writes a `restore_admin` entry to
+   `admin_audit`.
+6. **Confirm.** The new admin signs out and in again (to receive the claim) and
+   opens the admin screens. Check the `admin_audit` entry and that
+   `system/alerts.noAdmin` is gone.
+7. Leave orphaned admin profiles unchanged. Removing them is a separate
+   decision with its own approval.
 
 ## Android release signing
 
