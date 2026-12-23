@@ -23,7 +23,9 @@
 //     Firebase CLI stamps on every source deploy), for the functions named in --expect-functions,
 //   * scheduler bookkeeping (next/last run time, user update time) for those functions' jobs,
 //   * a Storage bucket's metadata generation when a Storage-triggered function was deployed
-//     (Cloud Functions re-registers the bucket notification).
+//     (Cloud Functions re-registers the bucket notification),
+//   * a new ruleset on the releases named in --expect-rules (firestore = cloud.firestore,
+//     storage = firebase.storage/<bucket>); a release expected to change but unchanged also stops.
 // Snapshots carry `guardVersion`; diffing snapshots taken by different guard versions is refused (F-5.1:
 // version 2 reports `retry` from failurePolicy.retry, version 1 reported any failurePolicy as retry=true).
 // Anything else (an enabled API, an IAM binding, a new service account or key, a changed schedule, a new
@@ -193,7 +195,10 @@ const SOURCE_HASH_LABEL = 'firebase-functions-hash';
 const VOLATILE_JOB = ['userUpdateTime', 'scheduleTime', 'lastAttemptTime'];
 const STORAGE_EVENT = 'google.storage.object.finalize';
 
-export function diffStates(a, b, expectFunctions = []) {
+const rulesAlias = (name, wanted) => wanted.some((w) => w === name || (w === 'firestore' && name === 'cloud.firestore') ||
+  (w === 'storage' && name.startsWith('firebase.storage/')));
+
+export function diffStates(a, b, expectFunctions = [], { expectRules = [] } = {}) {
   const expected = new Set(expectFunctions);
   const problems = [];
   // Canonical comparison: Google APIs return map fields (e.g. function labels) in varying key order.
@@ -222,6 +227,17 @@ export function diffStates(a, b, expectFunctions = []) {
         if (bumped && !expected.has(n)) problems.push(`functions: ${n} redeployed but not expected`);
         if (!bumped && expected.has(n)) problems.push(`functions: ${n} expected to be redeployed but unchanged`);
       }
+      continue;
+    }
+    if (sec === 'rulesReleases' && Array.isArray(x) && Array.isArray(y)) {
+      const A = byName(x); const B = byName(y);
+      for (const n of new Set([...Object.keys(A), ...Object.keys(B)])) {
+        if (!A[n] || !B[n]) { problems.push(`rulesReleases: ${n} ${A[n] ? 'removed' : 'added'}`); continue; }
+        const changed = A[n].ruleset !== B[n].ruleset;
+        if (changed && !rulesAlias(n, expectRules)) problems.push(`rulesReleases: ${n} has a new ruleset but was not expected`);
+        if (!changed && rulesAlias(n, expectRules)) problems.push(`rulesReleases: ${n} expected to change but unchanged`);
+      }
+      for (const w of expectRules) if (![...Object.keys(B)].some((n) => rulesAlias(n, [w]))) problems.push(`rulesReleases: expected release ${w} not found`);
       continue;
     }
     if (sec === 'schedulerJobs' && Array.isArray(x) && Array.isArray(y)) {
@@ -270,13 +286,14 @@ async function main() {
     const unreadable = Object.entries(s).filter(([, v]) => v && v.error).map(([k, v]) => `${k} (${v.error})`);
     console.log(`snapshot ${out}: ${Array.isArray(s.functions) ? s.functions.length : '?'} functions, ${Array.isArray(s.enabledServices) ? s.enabledServices.length : '?'} APIs, ${Array.isArray(s.projectIam) ? s.projectIam.length : '?'} IAM roles${unreadable.length ? `; unreadable: ${unreadable.join(', ')}` : ''}`);
   } else if (cmd === 'diff') {
-    const [fa, fb] = rest.filter((x) => !x.startsWith('--') && x !== opt('--expect-functions'));
+    const [fa, fb] = rest.filter((x) => !x.startsWith('--') && x !== opt('--expect-functions') && x !== opt('--expect-rules'));
     const expect = (opt('--expect-functions') || '').split(',').filter(Boolean);
-    const problems = diffStates(JSON.parse(fs.readFileSync(fa, 'utf8')), JSON.parse(fs.readFileSync(fb, 'utf8')), expect);
+    const expectRules = (opt('--expect-rules') || '').split(',').filter(Boolean);
+    const problems = diffStates(JSON.parse(fs.readFileSync(fa, 'utf8')), JSON.parse(fs.readFileSync(fb, 'utf8')), expect, { expectRules });
     if (problems.length) { console.log(`STOP: ${problems.length} unexpected infrastructure change(s):\n  ${problems.join('\n  ')}`); process.exit(1); }
-    console.log(`OK: no unexpected infrastructure changes${expect.length ? ` (${expect.length} functions redeployed as expected)` : ''}`);
+    console.log(`OK: no unexpected infrastructure changes${expect.length ? ` (${expect.length} functions redeployed as expected)` : ''}${expectRules.length ? ` (rules released as expected: ${expectRules.join(', ')})` : ''}`);
   } else {
-    console.log('usage: infra-state.mjs snapshot --project <id> --out <file> | diff <before> <after> [--expect-functions a,b]');
+    console.log('usage: infra-state.mjs snapshot --project <id> --out <file> | diff <before> <after> [--expect-functions a,b] [--expect-rules firestore,storage]');
     process.exit(2);
   }
 }

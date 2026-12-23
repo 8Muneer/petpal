@@ -17,7 +17,7 @@ on:
   pull_request:
     paths-ignore: ['**.md']
   push:
-    branches: [main, 'feat/**', 'fix/**']
+    branches: [main, 'feat/**', 'fix/**', 'proposal/**']
     paths-ignore: ['**.md']
   workflow_dispatch:
 

@@ -189,24 +189,69 @@ Limits of direct Firebase Auth deletion (outside the app):
 - After a single deletion, `onAuthUserDeleted` audits it
   (`admin_signin_deleted`), raises the no-admin alert if no available admin is
   left, and then removes the account's data, including the profile.
-- Bulk Admin SDK deletions (`deleteUsers`) fire no event. The hourly check
-  finds the profile: `orphan_suspected` within about an hour, `orphan_reported`
-  an hour later. **In report-only mode it doesn't audit or alert**; only with
-  orphan clean-up enabled is the profile held (`needs_attention`) and the
-  audit and alert path run.
-- Remaining ID tokens: up to an hour after a deletion or a disable. The admin
-  callables refuse them. Firestore rules (`isAdmin()` reads the profile) and
-  Storage rules (the `role` claim) don't:
-  - a deleted admin loses Firestore access once the profile is removed
-    (seconds after a single deletion);
-  - a disabled admin, or one removed by bulk deletion, keeps it until the
-    token expires.
-  A tested mitigation is prepared but not deployed (admin-session revocation;
-  see the F-5.1 review).
-- Removing an admin's access in an emergency: demote them with `setUserRole`
-  (takes effect in Firestore at once; the Storage `role` claim lasts until the
-  token expires). Disabling them in the console leaves up to an hour of rule
-  access.
+- Bulk Admin SDK deletions (`deleteUsers`) fire no event. The hourly
+  admin-session sweep (below) finds them: it audits the removal and raises the
+  no-admin alert if no available admin is left. This doesn't depend on orphan
+  reconciliation, which stays report-only: the profile is only marked
+  `orphan_suspected`, then `orphan_reported`, and is never deleted unless
+  `system/privacy.orphanCleanupEnabled` is set.
+
+### Administrator session revocation (F-5.2)
+
+An ID token stays valid for up to an hour after the account is deleted or
+disabled, and Firestore and Storage rules can't see that. A server-written
+marker closes the gap:
+
+- `admin_revocations/{uid}` = `{ revokedAtSeconds, state, reason, updatedAt }`.
+  Only the Admin SDK writes it. Every client is refused read and write, admins
+  included.
+- `firestore.rules` `isAdmin()` additionally requires no marker, or
+  `request.auth.token.auth_time > revokedAtSeconds`. Tokens from a sign-in at
+  or before the revocation lose admin powers; ordinary user rights stay.
+  - A malformed marker, or a token without `auth_time`, fails closed for admin
+    powers only.
+  - A new sign-in after re-enabling restores admin powers. Refreshing the
+    token doesn't: it keeps the old `auth_time`. Revocation also revokes the
+    refresh tokens, so the app has to sign in again.
+- `storage.crossservice.rules` `poi_images` writes need the `role` claim, the
+  profile still saying `admin`, and the same marker check. That reads two
+  Firestore documents, the Storage rules limit, so don't add a third read to
+  this rule.
+- Who writes markers:
+  - `reportAdminAuthDeletion` (the deletion trigger, its retries and
+    reconciliation): seconds after a single deletion;
+  - the hourly sweep in `accountDeletionMaintenance`: an admin whose sign-in
+    became disabled or missing is revoked and audited
+    (`admin_signin_disabled` / `admin_signin_deleted`). When it's active again
+    the marker is relabelled, and the revocation time is kept;
+  - `functions/scripts/revoke-admin-session.js` for the owner: immediate. It
+    is dry-run by default, `--apply` needs the email, `--disable` also disables
+    the sign-in, and it refuses to disable the last available admin.
+- If Auth can't be asked, the sweep writes nothing and raises no alert; the
+  next run retries. A marker never grants anything, so every failure leaves
+  access the same or narrower.
+- `functions/scripts/check-admin-sessions.js` is a read-only lockout check.
+  Exit 4 means an available admin's newest session would be refused (they must
+  sign in again). Run it before any rules change and after each sweep during
+  a rollout.
+
+How fast a removed admin loses privileged access through an existing session:
+
+| How the admin is removed | Admin callables | Firestore rules | Storage `poi_images` | Audit and no-admin alert |
+|---|---|---|---|---|
+| Deletes own account in the app (`deleteAccount`) | at once | at once (profile removed first) | at once (profile check) | not needed (the last admin is refused) |
+| Demoted (`setUserRole`) | at once | at once | at once (profile check) | `admin_audit` entry at once |
+| Suspended or banned (legacy data only; admins can't be restricted in the app) | at once | at once | at once | n/a |
+| Sign-in deleted on its own (console, Admin SDK `deleteUser`, client `user.delete()`) | at once | seconds (deletion trigger) | seconds | seconds |
+| **Bulk deletion** (`deleteUsers`, no event) | at once | **next hourly sweep, up to 60 min** | up to 60 min | next hourly sweep |
+| **Disabled in the console or Admin SDK** | at once | **next hourly sweep, up to 60 min** | up to 60 min | next hourly sweep |
+| `revoke-admin-session.js` (with or without `--disable`) | at once | at once | at once | at once |
+
+The token itself expires within an hour, so for the two bold rows the
+remaining exposure is up to whichever comes first: the next sweep or the
+token's expiry. If Auth is unavailable during the sweep, the next sweep
+retries, and the token still expires. To remove an admin immediately, use the
+script, not the console.
 
 ### Administrator recovery procedure
 

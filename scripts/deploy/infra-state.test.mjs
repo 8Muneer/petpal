@@ -133,6 +133,27 @@ async function withServer(handler, fn) {
 const okAsync = async (name, fn) => { await fn(); n++; console.log(`  ok - ${name}`); };
 const fast = { timeoutMs: 300, attempts: 2, backoffMs: 10 };
 
+// ── F-5.2: expected rules releases ─────────────────────────────────────────
+const withRules = (s) => ({ ...clone(s), rulesReleases: [{ name: 'cloud.firestore', ruleset: 'r-fs-1' }, { name: 'firebase.storage/demo-bucket', ruleset: 'r-st-1' }] });
+ok('F-5.2: an unexpected new ruleset stops the rollout', () => {
+  const a = withRules(base); const b = clone(a); b.rulesReleases[0].ruleset = 'r-fs-2';
+  assert.ok(diffStates(a, b).some((x) => x.includes('cloud.firestore has a new ruleset but was not expected')));
+});
+ok('F-5.2: --expect-rules firestore allows only the Firestore release to change', () => {
+  const a = withRules(base); const b = clone(a); b.rulesReleases[0].ruleset = 'r-fs-2';
+  assert.deepEqual(diffStates(a, b, [], { expectRules: ['firestore'] }), []);
+  const c = clone(b); c.rulesReleases[1].ruleset = 'r-st-2';
+  assert.ok(diffStates(a, c, [], { expectRules: ['firestore'] }).some((x) => x.includes('firebase.storage/demo-bucket has a new ruleset but was not expected')));
+  assert.deepEqual(diffStates(a, c, [], { expectRules: ['firestore', 'storage'] }), []);
+});
+ok('F-5.2: an expected release that did not change, or a new/removed release, stops the rollout', () => {
+  const a = withRules(base);
+  assert.ok(diffStates(a, clone(a), [], { expectRules: ['storage'] }).some((x) => x.includes('expected to change but unchanged')));
+  const b = clone(a); b.rulesReleases.push({ name: 'cloud.firestore/restore-check', ruleset: 'r-x' });
+  assert.ok(diffStates(a, b, [], {}).some((x) => x.includes('cloud.firestore/restore-check added')));
+  assert.ok(diffStates(a, clone(a), [], { expectRules: ['cloud.firestore/other'] }).some((x) => x.includes('expected release cloud.firestore/other not found')));
+});
+
 await okAsync('F-5.1: an endpoint that never answers yields {error:"timeout"} instead of hanging', async () => {
   let hits = 0;
   await withServer(() => { hits++; /* never respond */ }, async (url) => {

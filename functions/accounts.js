@@ -451,8 +451,10 @@ async function accountDeletionMaintenance(now = Date.now()) {
     console.error('[accountDeletionMaintenance] reconciliation stopped:', protections.sanitize(err, 120));
     return { error: true };
   });
-  // Proposal: admins disabled or deleted outside the app (console, bulk
-  // deletion) lose their remaining sessions within the hour.
+  // F-5.2: admins disabled or deleted outside the app (console, bulk
+  // deletion) lose their remaining sessions within the hour, are audited, and
+  // the no-admin alert is raised if none is available. Independent of the
+  // orphan reconciliation and its report-only mode.
   result.adminSessions = await admins.sweepAdminSessions(now).catch((err) => {
     console.error('[accountDeletionMaintenance] admin session sweep failed:', protections.sanitize(err, 120));
     return { error: true };
@@ -579,7 +581,7 @@ async function reportAdminAuthDeletion(uid, now = Date.now()) {
       authVerified = false;
       remaining = adminDocs.filter((doc) => doc.id !== uid && isRealAdmin(doc)).length;
     }
-    // Proposal: the deleted admin's still-valid ID token loses admin powers
+    // F-5.2: the deleted admin's still-valid ID token loses admin powers
     // in the rules at once (admin_revocations). Best effort: the report
     // continues if it fails, and the hourly sweep writes it again.
     await admins.revokeAdminSessions(uid, { reason: 'sign_in_deleted', state: 'missing', now })
